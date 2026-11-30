@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -12,6 +13,7 @@ import (
 // kills a real `tart run` when that context is cancelled.
 type runBlocksCommandRunner struct {
 	*mockCommandRunner
+	running *atomic.Int32 // tart run calls that have not returned; may be nil
 }
 
 func (r runBlocksCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -19,6 +21,10 @@ func (r runBlocksCommandRunner) Run(ctx context.Context, name string, args ...st
 		r.mockCommandRunner.mu.Lock()
 		r.mockCommandRunner.calls = append(r.mockCommandRunner.calls, cmdCall{name: name, args: args})
 		r.mockCommandRunner.mu.Unlock()
+		if r.running != nil {
+			r.running.Add(1)
+			defer r.running.Add(-1)
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -35,7 +41,7 @@ func newRunBlocksProvider() *TartProvider {
 		"tart clone": {}, "tart exec": {}, "tart stop": {}, "tart delete": {},
 	}}
 	p := newTestTartProvider(cmd)
-	p.cmd = runBlocksCommandRunner{cmd}
+	p.cmd = runBlocksCommandRunner{cmd, nil}
 	return p
 }
 
@@ -126,7 +132,8 @@ func TestTartProvider_CancelDuringBoot_EndsTartRun(t *testing.T) {
 		"tart exec": {err: errExecNotReady},
 	}}
 	p := newTestTartProvider(cmd)
-	p.cmd = runBlocksCommandRunner{cmd}
+	running := &atomic.Int32{}
+	p.cmd = runBlocksCommandRunner{cmd, running}
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 
@@ -146,6 +153,43 @@ func TestTartProvider_CancelDuringBoot_EndsTartRun(t *testing.T) {
 	if n := cmd.callCount("tart stop runner-abc"); n != 1 {
 		t.Fatalf("tart stop calls = %d, want 1 (destroyVM after a cancelled boot)", n)
 	}
+	if cmd.callCount("tart run runner-abc") != 1 {
+		t.Fatal("the boot never started tart run; the test proves nothing")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for running.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("tart run still running after a boot cancelled before the guest agent answered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 var errExecNotReady = errors.New("guest agent not ready")
+
+// With the VM no longer tied to the work context, RemoveInstance is the only
+// thing that ends tart run at Shutdown. When tart stop and tart delete both
+// fail, the VM must still end, or it outlives runscaler and holds a host slot.
+func TestTartProvider_RemoveInstance_StopAndDeleteFail_EndsTartRun(t *testing.T) {
+	cmd := &mockCommandRunner{results: map[string]cmdResult{
+		"tart clone": {}, "tart exec": {},
+		"tart stop":   {err: errors.New("tart stop failed")},
+		"tart delete": {err: errors.New("tart delete failed")},
+	}}
+	p := newTestTartProvider(cmd)
+	p.cmd = runBlocksCommandRunner{cmd, nil}
+
+	id, err := p.StartInstance(context.Background(), "runner-abc", "jit")
+	if err != nil {
+		t.Fatalf("StartInstance() error: %v", err)
+	}
+	vm, _ := p.activeVMs.Load(id)
+	if err := p.RemoveInstance(context.Background(), id); err == nil {
+		t.Fatal("RemoveInstance() = nil, want the delete error so the controller retries")
+	}
+	select {
+	case <-vm.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tart run still running after RemoveInstance with failing stop and delete")
+	}
+}

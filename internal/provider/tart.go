@@ -757,6 +757,9 @@ func (p *TartProvider) RemoveInstance(ctx context.Context, instanceID string) er
 		knownStopped = knownStopped || vmExited(vm)
 	}
 	if tracked && !knownStopped {
+		// tart run no longer ends with the caller's context (bootVM), so
+		// end it here; the slot is released once it has exited.
+		vm.cancel()
 		p.releaseVMWhenExited(vm)
 	}
 	if tracked && knownStopped {
