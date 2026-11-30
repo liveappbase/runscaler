@@ -529,8 +529,12 @@ func (p *TartProvider) bootVM(ctx context.Context, name string) (*warmVM, error)
 			slog.String("name", name), slog.Any("error", err))
 	}
 
-	// 4. Start VM in background (tart run blocks until VM shuts down)
-	vmCtx, vmCancel := context.WithCancel(ctx)
+	// 4. Start VM in background (tart run blocks until VM shuts down).
+	// The VM outlives ctx: a drain cancels the caller's context while busy
+	// runners finish their jobs, so only destroyVM/RemoveInstance (vm.cancel)
+	// end it. Cancelling ctx before the guest agent answers still ends the
+	// boot: waitForExec returns and destroyVM runs.
+	vmCtx, vmCancel := context.WithCancel(context.WithoutCancel(ctx))
 	vmDone := make(chan struct{})
 	go func() {
 		defer vmCancel()
