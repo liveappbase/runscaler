@@ -4,3 +4,5 @@ Copyright (c) the runscaler authors, licensed under the MIT License (see LICENSE
 Modified by liveappbase:
 - A drain keeps busy Tart VMs running until their jobs end (ysya/runscaler#95).
 - RemoveInstance ends `tart run` when `tart stop` and `tart delete` both fail.
+- A drain that cancels a Tart start after the runner was launched keeps the VM; the controller asks GitHub
+  before it removes it.

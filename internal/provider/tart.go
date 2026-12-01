@@ -712,9 +712,8 @@ func (p *TartProvider) StartInstance(ctx context.Context, name string, jitConfig
 				slog.String("vmName", vm.name),
 				slog.String("runner", name),
 			)
-			if err := p.runRunner(ctx, vm.name, jitConfig); err != nil {
-				p.destroyVM(vm)
-				return "", fmt.Errorf("failed to start runner: %w", err)
+			if err := p.startRunner(ctx, vm, jitConfig); err != nil {
+				return "", err
 			}
 			p.activeVMs.Store(vm.name, vm)
 			p.logger.Debug("Runner started (warm)", slog.String("name", vm.name))
@@ -728,9 +727,8 @@ func (p *TartProvider) StartInstance(ctx context.Context, name string, jitConfig
 		return "", err
 	}
 
-	if err := p.runRunner(ctx, vm.name, jitConfig); err != nil {
-		p.destroyVM(vm)
-		return "", fmt.Errorf("failed to start runner: %w", err)
+	if err := p.startRunner(ctx, vm, jitConfig); err != nil {
+		return "", err
 	}
 
 	p.activeVMs.Store(name, vm)
@@ -900,8 +898,29 @@ func writeJITCmd(path, jitConfig string) string {
 	return fmt.Sprintf("umask 077; printf %%s %s > %s", shell.Quote(jitConfig), shell.Quote(path))
 }
 
-// Uses Virtio gRPC (Guest Agent) instead of SSH — no network dependency.
-func (p *TartProvider) runRunner(ctx context.Context, vmName, jitConfig string) error {
+// startRunner runs the runner on vm. A start the context cancelled (a drain
+// or shutdown) after the launch keeps its VM: the runner may already hold a
+// job GitHub assigned, and the controller asks GitHub before it removes the
+// VM. Any other failure, or a cancel before the launch, deletes the VM.
+func (p *TartProvider) startRunner(ctx context.Context, vm *warmVM, jitConfig string) error {
+	launched, err := p.runRunner(ctx, vm.name, jitConfig)
+	if err == nil {
+		return nil
+	}
+	// The context, not the error: a killed `tart exec` returns "signal: killed".
+	if launched && ctx.Err() != nil {
+		p.logger.Info("Runner start cancelled after launch; the controller decides",
+			slog.String("vm", vm.name), slog.Any("error", err))
+		return nil
+	}
+	p.destroyVM(vm)
+	return fmt.Errorf("failed to start runner: %w", err)
+}
+
+// runRunner reports launched once the runner launch was attempted, whatever
+// that call returned. Uses Virtio gRPC (Guest Agent) instead of SSH — no
+// network dependency.
+func (p *TartProvider) runRunner(ctx context.Context, vmName, jitConfig string) (launched bool, err error) {
 	// Before the runner first dials GitHub: a pooled VM may have booted while
 	// the host's VPN was in a different state.
 	p.configureGuestNetwork(ctx, vmName)
@@ -909,24 +928,24 @@ func (p *TartProvider) runRunner(ctx context.Context, vmName, jitConfig string) 
 	// Verify runner binary exists before attempting to start
 	runScript := p.runnerDir + "/run.sh"
 	if _, err := p.cmd.Run(ctx, "tart", "exec", vmName, "test", "-x", runScript); err != nil {
-		return fmt.Errorf("runner not found at %s on %s: %w", runScript, vmName, err)
+		return false, fmt.Errorf("runner not found at %s on %s: %w", runScript, vmName, err)
 	}
 
 	// Quote the complete payload instead of embedding it in a heredoc, whose
 	// delimiter could otherwise be injected by a malicious response.
 	writeJIT := writeJITCmd(jitConfigPath, jitConfig)
 	if _, err := p.cmd.Run(ctx, "tart", "exec", vmName, "sh", "-c", writeJIT); err != nil {
-		return fmt.Errorf("failed to write JIT config on %s: %w", vmName, err)
+		return false, fmt.Errorf("failed to write JIT config on %s: %w", vmName, err)
 	}
 
 	if _, err := p.cmd.Run(ctx, "tart", "exec", vmName, "sh", "-c", runnerStartCmd(runScript, jitConfigPath)); err != nil {
-		return fmt.Errorf("failed to start runner on %s: %w", vmName, err)
+		return true, fmt.Errorf("failed to start runner on %s: %w", vmName, err)
 	}
 
 	// Hand the VM over only once the runner holds a session with GitHub. A
 	// runner that dies or never connects leaves the VM running, so nothing
 	// else would notice while its job stays queued.
-	return p.waitRunnerListening(ctx, vmName)
+	return true, p.waitRunnerListening(ctx, vmName)
 }
 
 // defaultRunnerPoll spaces the readiness checks while a runner starts. Each
