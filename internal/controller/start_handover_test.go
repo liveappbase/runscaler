@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -21,8 +22,12 @@ import (
 // returns success, as the Tart provider does for a launched runner.
 type handOverProvider struct {
 	started chan string
+	ms      *mockScaleset
 	mu      sync.Mutex
 	removed []string
+	// deregsAtRemove is how many RemoveRunner calls GitHub had seen at each
+	// RemoveInstance, so a test can check GitHub was asked first.
+	deregsAtRemove []int
 }
 
 func (p *handOverProvider) StartInstance(ctx context.Context, name, _ string) (string, error) {
@@ -32,9 +37,11 @@ func (p *handOverProvider) StartInstance(ctx context.Context, name, _ string) (s
 }
 
 func (p *handOverProvider) RemoveInstance(_ context.Context, id string) error {
+	n := len(p.ms.deregisteredIDs())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.removed = append(p.removed, id)
+	p.deregsAtRemove = append(p.deregsAtRemove, n)
 	return nil
 }
 
@@ -48,7 +55,7 @@ func (p *handOverProvider) removedIDs() []string {
 
 func startHandOver(t *testing.T, ms *mockScaleset) (*ScaleSetController, *handOverProvider, *logRecorder, string, chan error) {
 	t.Helper()
-	hp := &handOverProvider{started: make(chan string, 1)}
+	hp := &handOverProvider{started: make(chan string, 1), ms: ms}
 	rec := &logRecorder{}
 	s := NewScaleSetController(1, 0, 5, hp, ms, slog.New(rec))
 	t.Cleanup(func() { s.Shutdown(context.Background()) })
@@ -119,12 +126,40 @@ func TestDrainRemovesHandedOverRunnerWithNoJob(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the drain did not end")
 	}
-	if !slices.Contains(ms.deregisteredIDs(), 1) {
-		t.Fatal("the handed-over runner was removed without asking GitHub first")
-	}
 	if !slices.Contains(hp.removedIDs(), "instance-"+name) {
 		t.Fatal("the handed-over runner with no job was not removed")
 	}
+	hp.mu.Lock()
+	first := hp.deregsAtRemove[0]
+	hp.mu.Unlock()
+	if first < 1 {
+		t.Fatal("the handed-over runner's VM was removed before GitHub was asked to remove the runner")
+	}
 	e := waitForLog(t, rec, "Runner removed")
 	assertInfoAttrs(t, e, map[string]string{"name": name, "instanceID": "instance-" + name, "reason": "drain"})
+}
+
+// K3: GitHub fails the first removal of the handed-over runner. The drain asks
+// again, then removes the VM with reason drain: the hand-over cannot leave a
+// VM behind on a GitHub error.
+func TestDrainRetriesHandedOverRunnerDeregistration(t *testing.T) {
+	ms := &mockScaleset{removeErrOnce: map[int]error{1: errors.New("GitHub unavailable")}}
+	_, hp, rec, name, done := startHandOver(t, ms)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the drain did not end after GitHub's second answer")
+	}
+	if got := ms.deregisteredIDs(); len(got) != 2 || got[0] != 1 || got[1] != 1 {
+		t.Fatalf("RemoveRunner calls = %v, want runner 1 asked twice", got)
+	}
+	if got := hp.removedIDs(); len(got) != 1 || got[0] != "instance-"+name {
+		t.Fatalf("removed = %v, want instance-%s once", got, name)
+	}
+	e := waitForLog(t, rec, "Runner removed")
+	assertInfoAttrs(t, e, map[string]string{"name": name, "reason": "drain"})
 }

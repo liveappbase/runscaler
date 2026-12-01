@@ -712,7 +712,7 @@ func (p *TartProvider) StartInstance(ctx context.Context, name string, jitConfig
 				slog.String("vmName", vm.name),
 				slog.String("runner", name),
 			)
-			if err := p.startRunner(ctx, vm, jitConfig); err != nil {
+			if err := p.startRunner(ctx, name, vm, jitConfig); err != nil {
 				return "", err
 			}
 			p.activeVMs.Store(vm.name, vm)
@@ -727,7 +727,7 @@ func (p *TartProvider) StartInstance(ctx context.Context, name string, jitConfig
 		return "", err
 	}
 
-	if err := p.startRunner(ctx, vm, jitConfig); err != nil {
+	if err := p.startRunner(ctx, name, vm, jitConfig); err != nil {
 		return "", err
 	}
 
@@ -902,7 +902,7 @@ func writeJITCmd(path, jitConfig string) string {
 // or shutdown) after the launch keeps its VM: the runner may already hold a
 // job GitHub assigned, and the controller asks GitHub before it removes the
 // VM. Any other failure, or a cancel before the launch, deletes the VM.
-func (p *TartProvider) startRunner(ctx context.Context, vm *warmVM, jitConfig string) error {
+func (p *TartProvider) startRunner(ctx context.Context, runner string, vm *warmVM, jitConfig string) error {
 	launched, err := p.runRunner(ctx, vm.name, jitConfig)
 	if err == nil {
 		return nil
@@ -910,7 +910,7 @@ func (p *TartProvider) startRunner(ctx context.Context, vm *warmVM, jitConfig st
 	// The context, not the error: a killed `tart exec` returns "signal: killed".
 	if launched && ctx.Err() != nil {
 		p.logger.Info("Runner start cancelled after launch; the controller decides",
-			slog.String("vm", vm.name), slog.Any("error", err))
+			slog.String("runner", runner), slog.String("vm", vm.name), slog.Any("error", err))
 		return nil
 	}
 	p.destroyVM(vm)
@@ -942,9 +942,10 @@ func (p *TartProvider) runRunner(ctx context.Context, vmName, jitConfig string) 
 		return true, fmt.Errorf("failed to start runner on %s: %w", vmName, err)
 	}
 
-	// Hand the VM over only once the runner holds a session with GitHub. A
-	// runner that dies or never connects leaves the VM running, so nothing
-	// else would notice while its job stays queued.
+	// Succeed only once the runner holds a session with GitHub. A runner that
+	// dies or never connects would leave the VM running, so nothing else would
+	// notice while its job stays queued (startRunner deletes it). A drain that
+	// cancels this wait hands the VM over instead (startRunner).
 	return true, p.waitRunnerListening(ctx, vmName)
 }
 
@@ -954,7 +955,8 @@ const defaultRunnerPoll = 2 * time.Second
 
 // waitRunnerListening polls until the runner prints "Listening for Jobs",
 // then checks that it survives its first poll for messages. Errors carry the
-// runner's own explanation, since the VM is deleted right after.
+// runner's own explanation, since with a live context the VM is deleted right
+// after.
 func (p *TartProvider) waitRunnerListening(ctx context.Context, vmName string) error {
 	poll := cmp.Or(p.runnerPoll, defaultRunnerPoll)
 	timeout := cmp.Or(p.runnerListenTimeout, config.DefaultReadyTimeout)

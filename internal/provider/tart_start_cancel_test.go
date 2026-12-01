@@ -181,7 +181,7 @@ func TestTartProvider_CancelInSettle_HandsVMOver(t *testing.T) {
 // P3: the same on a VM taken from the warm pool. The instance is the pool VM,
 // named by the pool, not by the runner.
 func TestTartProvider_WarmCancelInSettle_HandsVMOver(t *testing.T) {
-	p, cmd, ctx, _ := newCancelProvider(readyGrep, nil)
+	p, cmd, ctx, logs := newCancelProvider(readyGrep, nil)
 	p.poolSize = 1
 	p.StartPool(context.Background())
 	defer p.Shutdown(context.Background())
@@ -194,6 +194,16 @@ func TestTartProvider_WarmCancelInSettle_HandsVMOver(t *testing.T) {
 		t.Fatalf("StartInstance() error = %v, want the launched VM handed to the controller", err)
 	}
 	assertHandedOver(t, p, cmd, id, err)
+	// The pool names the VM, so the line must name both the runner and the VM.
+	var line string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "cancelled after launch") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "runner=runner-abc") || !strings.Contains(line, "vm="+id) {
+		t.Fatalf("hand-over line = %q, want runner=runner-abc and vm=%s", line, id)
+	}
 }
 
 // P4: the drain cancels the launch exec itself. A killed `tart exec` returns

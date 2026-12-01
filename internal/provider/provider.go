@@ -11,6 +11,9 @@ import (
 type InstanceProvider interface {
 	// StartInstance creates and starts a new ephemeral runner with the given
 	// name and JIT configuration. Returns an instance ID used for cleanup.
+	// It may succeed after ctx is cancelled (a drain) when the runner was
+	// already launched; the caller then deregisters the runner before it
+	// removes the instance, since GitHub may have assigned it a job.
 	StartInstance(ctx context.Context, name string, jitConfig string) (instanceID string, err error)
 
 	// RemoveInstance stops and removes a runner by its instance ID. It must be
