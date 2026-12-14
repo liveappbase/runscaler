@@ -133,7 +133,7 @@ log-level = "info"
 cpu = 4                  # CPU cores per VM (0 = use image default)
 memory = 8192            # Memory in MB per VM (0 = use image default)
 runner-dir = "/Users/admin/actions-runner"  # default
-pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s cold boot)
+pool-size = 0            # warm VMs: Linux guests only in this fork (a macOS guest needs 0)
 # home = "/Volumes/Data/tart"          # TART_HOME for the tart CLI ("" = ~/.tart)
 # cache-budget = 80                    # cap OCI/IPSW cache to N GB via `tart prune` (0 = disabled)
 # cache-cleanup-interval = "24h"       # how often the prune sweep runs
@@ -144,7 +144,8 @@ pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s co
 
 runscaler 會在啟動時從 Tart 映像檔偵測 guest OS，無須新增設定。macOS guest
 共用每台主機兩台 VM 的上限；`max-runners` 大於 2 時會限制為 2。
-macOS 規模集的 `min-runners` 或 `pool-size`，個別或合計超過 2 時會停止啟動。
+macOS 規模集的 `min-runners` 個別或合計超過 2 時會停止啟動；macOS guest 的
+`pool-size` 大於 0 時也會停止啟動（預熱的 macOS VM 會占用名額，卻不在主機的 slot pool 內）。
 Linux guest 不占 macOS 名額；每組最多執行 `max-runners` 台使用中的 VM，另加
 `pool-size` 台預熱 VM。省略 `max-runners` 時預設為 10，請依主機 CPU 與記憶體
 調整。
@@ -391,7 +392,7 @@ max-runners = 2
 runner-image = "ghcr.io/cirruslabs/macos-golden-gate-xcode:latest"
 labels = ["self-hosted", "macOS"]
 [scaleset.tart]
-pool-size = 2
+pool-size = 0
 ```
 
 <a id="cli-flags"></a>

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -211,5 +212,67 @@ func TestDinDRejectsSharedNetworkNamespaces(t *testing.T) {
 				t.Fatalf("valid network %q rejected: %v", network, err)
 			}
 		})
+	}
+}
+
+func TestDinDPrivilegeKeys(t *testing.T) {
+	v := viper.New()
+	v.SetConfigType("toml")
+	if err := v.ReadConfig(strings.NewReader(`
+[[scaleset]]
+name = "narrow"
+[scaleset.docker]
+daemon-mode = "dind"
+dind-capabilities = ["SYS_ADMIN", "CAP_NET_ADMIN"]
+dind-seccomp-profile = "/etc/runscaler/dind-seccomp.json"
+dind-no-new-privileges = true
+`)); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("warnings: %v", cfg.Warnings)
+	}
+	d := cfg.ResolveScaleSets()[0].Docker
+	if !slices.Equal(d.DinDCapabilities, []string{"SYS_ADMIN", "CAP_NET_ADMIN"}) || d.DinDSeccompProfile != "/etc/runscaler/dind-seccomp.json" || !d.DinDNoNewPrivileges {
+		t.Fatalf("keys not decoded: %+v", d)
+	}
+	for _, tt := range []struct {
+		name   string
+		modify func(*DockerConfig)
+		want   string
+	}{
+		{"unknown capability", func(d *DockerConfig) { d.DinDCapabilities = []string{"SYS_ADMIN", "MAKE_ME_ROOT"} }, "capability"},
+		{"all", func(d *DockerConfig) { d.DinDCapabilities = []string{"ALL"} }, "capability"},
+		{"relative profile", func(d *DockerConfig) {
+			d.DinDCapabilities = []string{"SYS_ADMIN"}
+			d.DinDSeccompProfile = "profile.json"
+		}, "seccomp"},
+		{"profile without capabilities", func(d *DockerConfig) { d.DinDSeccompProfile = "/etc/p.json" }, "seccomp"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ss := validScaleSetConfig()
+			ss.Docker.DaemonMode = "dind"
+			tt.modify(&ss.Docker)
+			if err := ss.Validate(); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate() = %v, want %q", err, tt.want)
+			}
+		})
+	}
+	ss := validScaleSetConfig()
+	ss.Docker.DaemonMode = "dind"
+	ss.Docker.DinDCapabilities = []string{"SYS_ADMIN", "cap_sys_chroot", "NET_ADMIN"}
+	ss.Docker.DinDSeccompProfile = "/etc/p.json"
+	ss.Docker.DinDNoNewPrivileges = true
+	if err := ss.Validate(); err != nil {
+		t.Fatalf("narrow dind refused: %v", err)
+	}
+	ss = validScaleSetConfig()
+	ss.Docker.DinDCapabilities = []string{"SYS_ADMIN"}
+	if err := ss.Validate(); err == nil || !strings.Contains(err.Error(), "dind") {
+		t.Fatalf("capabilities outside dind mode accepted: %v", err)
 	}
 }

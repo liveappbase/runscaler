@@ -176,7 +176,7 @@ log-level = "info"
 cpu = 4                  # CPU cores per VM (0 = use image default)
 memory = 8192            # Memory in MB per VM (0 = use image default)
 runner-dir = "/Users/admin/actions-runner"  # default
-pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s cold boot)
+pool-size = 0            # warm VMs: Linux guests only in this fork (a macOS guest needs 0)
 # home = "/Volumes/Data/tart"          # TART_HOME for the tart CLI ("" = ~/.tart)
 # cache-budget = 80                    # cap OCI/IPSW cache to N GB via `tart prune` (0 = disabled)
 # cache-cleanup-interval = "24h"       # how often the prune sweep runs
@@ -191,8 +191,10 @@ pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s co
 
 runscaler detects each Tart image's guest OS at startup; no guest setting is
 needed. macOS guests share Apple's two-VM host limit: larger `max-runners`
-values are capped at 2. A `min-runners` or `pool-size` above 2, alone or summed
-across macOS scale sets, stops startup. Linux guests do not consume macOS
+values are capped at 2. A `min-runners` above 2, alone or summed across macOS
+scale sets, stops startup, and so does any `pool-size` above 0 on a macOS guest:
+a warm macOS VM holds a permit outside the host's slot pool, so a cold start
+holding the last slot could wait on that permit for ever. Linux guests do not consume macOS
 permits. Each Linux scale set can run up to `max-runners` active VMs plus
 `pool-size` warm VMs; omitted `max-runners` defaults to 10. Set these values
 for the host's available CPU and memory.
@@ -600,7 +602,7 @@ max-runners = 2
 runner-image = "ghcr.io/cirruslabs/macos-golden-gate-xcode:latest"
 labels = ["self-hosted", "macOS"]
 [scaleset.tart]
-pool-size = 2
+pool-size = 0
 ```
 
 ## CLI Flags

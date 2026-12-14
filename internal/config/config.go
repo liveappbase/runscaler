@@ -52,6 +52,8 @@ type Config struct {
 	Disk         DiskConfig         `mapstructure:"disk"`
 	Diagnostics  DiagnosticsConfig  `mapstructure:"diagnostics"`
 	ActionsCache ActionsCacheConfig `mapstructure:"actions-cache"`
+	// Slots serves the host's one slot pool to dvitest (see SlotsConfig).
+	Slots SlotsConfig `mapstructure:"slots"`
 
 	// Multi-scaleset mode: entries as produced by Load, with map-level
 	// inheritance from the top-level defaults already applied.
@@ -103,6 +105,10 @@ type ScaleSetConfig struct {
 	// first job.
 	DisableUpdate *bool `mapstructure:"disable-update"`
 
+	// Priority is the set's class in the host's slot pool: "high" (macOS on
+	// the Studio) or "normal" (default).
+	Priority string `mapstructure:"priority"`
+
 	// Docker provider settings
 	Docker DockerConfig `mapstructure:"docker"`
 
@@ -122,12 +128,17 @@ type DockerConfig struct {
 	DinDMemory         int            `mapstructure:"dind-memory"`
 	DinDCPU            int            `mapstructure:"dind-cpu"`
 	DinDPidsLimit      int64          `mapstructure:"dind-pids-limit"`
-	WorkspaceRoot      string         `mapstructure:"workspace-root"` // private host directory for per-runner Docker socket proxies
-	SharedVolume       string         `mapstructure:"shared-volume"`
-	Memory             int            `mapstructure:"memory"`     // Memory limit in MB (0 = unlimited)
-	CPU                int            `mapstructure:"cpu"`        // CPU cores (0 = unlimited)
-	PidsLimit          int64          `mapstructure:"pids-limit"` // Max pids (processes + threads) per container (0 = unlimited)
-	Platform           string         `mapstructure:"platform"`   // e.g. "linux/amd64" to force architecture
+	// DinDCapabilities replaces the daemon's privileged mode with exactly
+	// these capabilities; empty keeps it privileged.
+	DinDCapabilities    []string `mapstructure:"dind-capabilities"`
+	DinDSeccompProfile  string   `mapstructure:"dind-seccomp-profile"`
+	DinDNoNewPrivileges bool     `mapstructure:"dind-no-new-privileges"`
+	WorkspaceRoot       string   `mapstructure:"workspace-root"` // private host directory for per-runner Docker socket proxies
+	SharedVolume        string   `mapstructure:"shared-volume"`
+	Memory              int      `mapstructure:"memory"`     // Memory limit in MB (0 = unlimited)
+	CPU                 int      `mapstructure:"cpu"`        // CPU cores (0 = unlimited)
+	PidsLimit           int64    `mapstructure:"pids-limit"` // Max pids (processes + threads) per container (0 = unlimited)
+	Platform            string   `mapstructure:"platform"`   // e.g. "linux/amd64" to force architecture
 
 	// ActionsCacheURL selects an explicit cache receiver. NativeActionsCache
 	// fills an empty value from the manager's advertised URL.
@@ -628,6 +639,11 @@ func (ss *ScaleSetConfig) ValidationErrors() []error {
 		add(err)
 	}
 
+	switch ss.Priority {
+	case "", "normal", "high":
+	default:
+		add(fmt.Errorf("priority must be high or normal"))
+	}
 	switch ss.Provider {
 	case DefaultProvider:
 		if err := validateActionsCacheURL(ss.Docker.ActionsCacheURL); err != nil {
@@ -671,6 +687,9 @@ func (ss *ScaleSetConfig) ValidationErrors() []error {
 			}
 		}
 	case "tart":
+		if ss.Priority == "high" && ss.Tart.PoolSize > 0 {
+			add(fmt.Errorf("priority = \"high\" needs tart pool-size = 0: a warm VM holds a macOS permit with no slot"))
+		}
 		if ss.Tart.PoolSize < 0 || ss.Tart.PoolSize > ss.MaxRunners {
 			add(fmt.Errorf("tart pool-size must be between 0 and max-runners"))
 		}
@@ -745,6 +764,7 @@ func (c *Config) GlobalValidationErrors() []error {
 		problems = append(problems, fmt.Errorf("concurrent must be >= 0"))
 	}
 	problems = append(problems, c.ActionsCache.ValidationErrors(c.HealthPort)...)
+	problems = append(problems, c.Slots.ValidationErrors()...)
 	for _, err := range c.Disk.ValidationErrors() {
 		problems = append(problems, fmt.Errorf("disk: %w", err))
 	}

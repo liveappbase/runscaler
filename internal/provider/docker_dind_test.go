@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -33,8 +35,11 @@ type dinDFake struct {
 	fail     string
 	starting bool
 	initExit int64
-	images   map[string]bool
-	pulls    []string
+	onCreate func(dockerclient.ContainerCreateOptions)
+	// noNewPrivs models a daemon with no-new-privileges: sudo cannot gain root.
+	noNewPrivs bool
+	images     map[string]bool
+	pulls      []string
 }
 
 func (m *dinDFake) ImageInspect(ctx context.Context, image string, options ...dockerclient.ImageInspectOption) (dockerclient.ImageInspectResult, error) {
@@ -119,6 +124,9 @@ func (m *dinDFake) ContainerCreate(ctx context.Context, o dockerclient.Container
 	defer m.mu.Unlock()
 	role := o.Config.Labels["runscaler.dind-role"]
 	m.events = append(m.events, "create:"+role)
+	if m.onCreate != nil {
+		m.onCreate(o)
+	}
 	if m.fail == "create:"+role {
 		return dockerclient.ContainerCreateResult{}, errors.New("injected create failure")
 	}
@@ -259,6 +267,9 @@ func (m *dinDFake) ContainerWait(ctx context.Context, id string, _ dockerclient.
 	o, ok := m.objects[id]
 	exit := m.exits[id]
 	status := m.initExit
+	if m.noNewPrivs && ok && strings.Contains(strings.Join(o.Config.Cmd, " "), "sudo") {
+		status = 1
+	}
 	failure := m.fail
 	m.mu.Unlock()
 	if !ok {
@@ -660,5 +671,108 @@ func TestDockerWaitCancellationConsumesDecodedResult(t *testing.T) {
 				t.Fatal("decoded SDK wait result was abandoned on cancellation")
 			}
 		})
+	}
+}
+
+func dinDObject(t *testing.T, m *dinDFake, role string) dockerclient.ContainerCreateOptions {
+	t.Helper()
+	for _, o := range m.objects {
+		if o.Config.Labels[dindRoleLabel] == role {
+			return o
+		}
+	}
+	t.Fatalf("no %s container", role)
+	return dockerclient.ContainerCreateOptions{}
+}
+
+func TestDinDInitNeedsNoSudo(t *testing.T) {
+	m := newDinDFake()
+	m.noNewPrivs = true
+	var initCfg *container.Config
+	m.onCreate = func(o dockerclient.ContainerCreateOptions) {
+		if o.Config.Labels[dindRoleLabel] == "init" {
+			initCfg = o.Config
+		}
+	}
+	p := newDinDTestProvider(m)
+	if _, err := p.StartInstance(context.Background(), "nnp", ""); err != nil {
+		t.Fatalf("start under no-new-privileges: %v", err)
+	}
+	if initCfg == nil || initCfg.User != "0" || strings.Contains(strings.Join(initCfg.Cmd, " "), "sudo") {
+		t.Fatalf("init must run as uid 0 without sudo: %+v", initCfg)
+	}
+}
+
+func TestDinDNoSudoFakeRefusesSudo(t *testing.T) {
+	m := newDinDFake()
+	m.noNewPrivs = true
+	m.objects["id-x"] = dockerclient.ContainerCreateOptions{Config: &container.Config{Cmd: []string{"sudo chown x"}, Labels: map[string]string{dindRoleLabel: "init"}}}
+	r := m.ContainerWait(context.Background(), "id-x", dockerclient.ContainerWaitOptions{})
+	if got := <-r.Result; got.StatusCode == 0 {
+		t.Fatal("control: the fake must fail an init that calls sudo")
+	}
+}
+
+func TestDinDDaemonNoNewPrivileges(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		m := newDinDFake()
+		p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{DaemonMode: "dind", DinDNoNewPrivileges: on}}, m, slog.New(slog.DiscardHandler))
+		if _, err := p.StartInstance(context.Background(), "nnp", ""); err != nil {
+			t.Fatal(err)
+		}
+		d := dinDObject(t, m, "daemon")
+		if got := slices.Contains(d.HostConfig.SecurityOpt, "no-new-privileges=true"); got != on {
+			t.Fatalf("key %v: daemon SecurityOpt %v", on, d.HostConfig.SecurityOpt)
+		}
+	}
+}
+
+func TestDinDDaemonCapabilitiesReplacePrivileged(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "seccomp.json")
+	if err := os.WriteFile(profile, []byte(`{"defaultAction":"SCMP_ACT_ERRNO"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newDinDFake()
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDCapabilities: []string{"SYS_ADMIN", "cap_net_admin"}, DinDSeccompProfile: profile, DinDNoNewPrivileges: true,
+	}}, m, slog.New(slog.DiscardHandler))
+	if _, err := p.StartInstance(context.Background(), "narrow", ""); err != nil {
+		t.Fatal(err)
+	}
+	h := dinDObject(t, m, "daemon").HostConfig
+	if h.Privileged {
+		t.Fatal("daemon still privileged with a capability list")
+	}
+	if !slices.Equal(h.CapDrop, []string{"ALL"}) || !slices.Equal(h.CapAdd, []string{"SYS_ADMIN", "NET_ADMIN"}) {
+		t.Fatalf("capabilities not exact: add=%v drop=%v", h.CapAdd, h.CapDrop)
+	}
+	if !slices.Contains(h.SecurityOpt, `seccomp={"defaultAction":"SCMP_ACT_ERRNO"}`) || !slices.Contains(h.SecurityOpt, "no-new-privileges=true") {
+		t.Fatalf("SecurityOpt %v", h.SecurityOpt)
+	}
+	if h.MaskedPaths == nil || len(h.MaskedPaths) != 0 || h.ReadonlyPaths == nil || len(h.ReadonlyPaths) != 0 {
+		t.Fatalf("proc paths must be unmasked: masked=%#v ro=%#v", h.MaskedPaths, h.ReadonlyPaths)
+	}
+
+	m = newDinDFake()
+	p = newDinDTestProvider(m)
+	if _, err := p.StartInstance(context.Background(), "today", ""); err != nil {
+		t.Fatal(err)
+	}
+	h = dinDObject(t, m, "daemon").HostConfig
+	if !h.Privileged || len(h.CapAdd) != 0 || h.MaskedPaths != nil || len(h.SecurityOpt) != 0 {
+		t.Fatalf("control: without the keys the daemon must stay as today: %+v", h)
+	}
+}
+
+func TestDinDMissingSeccompProfileFailsStart(t *testing.T) {
+	m := newDinDFake()
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDCapabilities: []string{"SYS_ADMIN"}, DinDSeccompProfile: filepath.Join(t.TempDir(), "absent.json"),
+	}}, m, slog.New(slog.DiscardHandler))
+	if _, err := p.StartInstance(context.Background(), "noprofile", ""); err == nil {
+		t.Fatal("a missing seccomp profile must fail the start, never fall back to privileged")
+	}
+	if len(m.objects) != 0 || len(m.stores) != 0 {
+		t.Fatalf("rollback leaked: %v %v", m.objects, m.stores)
 	}
 }

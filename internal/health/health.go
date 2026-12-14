@@ -47,7 +47,16 @@ type HealthServer struct {
 	states      map[string]connectionState
 	diskFn      func() []DiskStatus
 	capacityFn  func() CapacityStatus
+	pools       map[string]func() PoolSetStatus
 	cacheFn     func() CacheStatus
+	setup       map[string]SetupFailure
+}
+
+// SetupFailure is a set's setup step that failed and is being retried.
+type SetupFailure struct {
+	ScaleSet  string `json:"scale_set"`
+	Step      string `json:"step"`
+	LastError string `json:"last_error"`
 }
 
 type connectionState struct {
@@ -68,6 +77,7 @@ type ScaleSetStatus struct {
 	Removing      int                    `json:"removing,omitempty"`
 	Metrics       *MetricsStatus         `json:"metrics,omitempty"`
 	Runtime       *metrics.RuntimeStatus `json:"runtime,omitempty"`
+	Pool          *PoolSetStatus         `json:"pool,omitempty"`
 }
 
 // MetricsStatus holds listener-level metrics for a scale set.
@@ -97,8 +107,30 @@ type DiskStatus struct {
 // CapacityStatus reports process-wide runner capacity leased across all scale
 // sets.
 type CapacityStatus struct {
-	Limit int `json:"limit"`
-	InUse int `json:"in_use"`
+	Limit            int `json:"limit"`
+	InUse            int `json:"in_use"`
+	Waiters          int `json:"waiters"`
+	DVitestInUse     int `json:"dvitest_in_use"`
+	DVitestOverTime  int `json:"dvitest_over_time"`
+	DVitestOverLimit int `json:"dvitest_over_limit"`
+	DVitestUnclaimed int `json:"dvitest_unclaimed"`
+	// DVitestMarkerUnreadable counts slots held for grant markers that
+	// could not be read at start (fail closed).
+	DVitestMarkerUnreadable int  `json:"dvitest_marker_unreadable"`
+	DVitestMarkerDirMissing bool `json:"dvitest_marker_dir_missing"`
+	// DVitestHoldUntil is when the dvitest hold after a freed slot ends
+	// (RFC 3339, UTC); empty when no hold is on.
+	DVitestHoldUntil string `json:"dvitest_hold_until"`
+}
+
+// PoolSetStatus is one set's view of the host's slot pool.
+type PoolSetStatus struct {
+	Class              string `json:"class"`
+	AdvertisedCapacity int    `json:"advertised_capacity"`
+	RePolls            int64  `json:"re_polls"`
+	RateLimited        int64  `json:"rate_limited"`
+	ServerErrors       int64  `json:"server_errors"`
+	AcquiresAtZero     int64  `json:"acquires_at_zero"`
 }
 
 type CacheStatus struct {
@@ -119,6 +151,8 @@ type HealthResponse struct {
 	Disk      []DiskStatus     `json:"disk,omitempty"`
 	Capacity  *CapacityStatus  `json:"capacity,omitempty"`
 	Cache     *CacheStatus     `json:"cache,omitempty"`
+	// SetupFailures are the sets whose setup is being retried.
+	SetupFailures []SetupFailure `json:"setup_failures,omitempty"`
 }
 
 // NewHealthServer creates a new health check HTTP server.
@@ -173,6 +207,23 @@ func (h *HealthServer) UnregisterController(name string) {
 	h.mu.Unlock()
 }
 
+// MarkSetupFailing reports that a set's setup step failed and is retried.
+func (h *HealthServer) MarkSetupFailing(name, step, lastError string) {
+	h.mu.Lock()
+	if h.setup == nil {
+		h.setup = map[string]SetupFailure{}
+	}
+	h.setup[name] = SetupFailure{ScaleSet: name, Step: step, LastError: lastError}
+	h.mu.Unlock()
+}
+
+// ClearSetupFailing ends MarkSetupFailing for a set.
+func (h *HealthServer) ClearSetupFailing(name string) {
+	h.mu.Lock()
+	delete(h.setup, name)
+	h.mu.Unlock()
+}
+
 func (h *HealthServer) MarkConnected(name string) {
 	h.mu.Lock()
 	state := h.states[name]
@@ -209,6 +260,16 @@ func (h *HealthServer) RegisterMetrics(name string, m MetricsProvider) {
 func (h *HealthServer) SetDiskProvider(fn func() []DiskStatus) {
 	h.mu.Lock()
 	h.diskFn = fn
+	h.mu.Unlock()
+}
+
+// RegisterPool adds a set's slot pool status to /healthz. fn must not block.
+func (h *HealthServer) RegisterPool(name string, fn func() PoolSetStatus) {
+	h.mu.Lock()
+	if h.pools == nil {
+		h.pools = make(map[string]func() PoolSetStatus)
+	}
+	h.pools[name] = fn
 	h.mu.Unlock()
 }
 
@@ -249,6 +310,11 @@ func (h *HealthServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		if !cache.Ready || cache.Degraded {
 			resp.Status = "degraded"
 		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(h.setup)) {
+		resp.SetupFailures = append(resp.SetupFailures, h.setup[name])
+		resp.Status = "degraded"
 	}
 
 	names := slices.Sorted(maps.Keys(h.controllers))
@@ -294,6 +360,10 @@ func (h *HealthServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			}
 			ss.Metrics = ms
 		}
+		if fn, ok := h.pools[name]; ok {
+			pool := fn()
+			ss.Pool = &pool
+		}
 		resp.ScaleSets = append(resp.ScaleSets, ss)
 	}
 
@@ -305,7 +375,7 @@ func (h *HealthServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (h *HealthServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
-	ready := len(h.controllers) > 0
+	ready := len(h.controllers) > 0 && len(h.setup) == 0
 	if h.cacheFn != nil {
 		cache := h.cacheFn()
 		ready = ready && cache.Ready && !cache.Degraded

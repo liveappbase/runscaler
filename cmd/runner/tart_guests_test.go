@@ -101,9 +101,8 @@ func TestApplyTartGuestLimits_RejectsWhatAppleCannotRun(t *testing.T) {
 		want string // "" means no problem
 	}{
 		{name: "min-runners above two", sets: []config.ScaleSetConfig{withMin("a", 3)}, want: `scaleset[0] "a": min-runners is 3`},
-		{name: "pool-size above two", sets: []config.ScaleSetConfig{withPool("a", 3)}, want: `scaleset[0] "a": tart pool-size is 3`},
+		{name: "pool-size above two", sets: []config.ScaleSetConfig{withPool("a", 3)}, want: `scaleset[0] "a": tart pool-size is 3, but this fork needs 0 on a macOS guest`},
 		{name: "combined min-runners", sets: []config.ScaleSetConfig{withMin("a", 1), withMin("b", 2)}, want: "combined min-runners of macOS guest scale sets is 3"},
-		{name: "combined pool-size", sets: []config.ScaleSetConfig{withPool("a", 2), withPool("b", 1)}, want: "combined tart pool-size of macOS guest scale sets is 3"},
 		{name: "two warm macOS runners", sets: []config.ScaleSetConfig{withMin("a", 1), withMin("b", 1)}},
 	}
 	for _, tt := range tests {
@@ -119,6 +118,26 @@ func TestApplyTartGuestLimits_RejectsWhatAppleCannotRun(t *testing.T) {
 				t.Fatalf("problems = %v, want exactly one containing %q", problems, tt.want)
 			}
 		})
+	}
+}
+
+// A warm macOS VM holds a permit and no CI slot, so a cold start that took
+// the last slot can wait on that permit for ever (Codex r2 P1-1): this fork
+// refuses pool-size > 0 on every macOS guest, whatever its priority. A Linux
+// guest's warm VM takes no permit and stays allowed.
+func TestApplyTartGuestLimits_RefusesAWarmPoolOnAMacOSGuest(t *testing.T) {
+	for _, priority := range []string{"", "normal", "high"} {
+		mac := tartSet("mac", "macos-image", 2)
+		mac.Tart.PoolSize, mac.Priority = 1, priority
+		problems := applyTartGuestLimits(tartRuntimes(map[string]provider.TartGuest{"mac": provider.TartGuestMacOS}, mac), slog.New(slog.DiscardHandler))
+		if len(problems) != 1 || !strings.Contains(problems[0].Error(), `scaleset[0] "mac": tart pool-size is 1, but this fork needs 0 on a macOS guest`) {
+			t.Fatalf("priority %q: problems = %v, want the warm pool refused", priority, problems)
+		}
+	}
+	linux := tartSet("linux", "linux-image", 2)
+	linux.Tart.PoolSize = 1
+	if problems := applyTartGuestLimits(tartRuntimes(map[string]provider.TartGuest{"linux": provider.TartGuestLinux}, linux), slog.New(slog.DiscardHandler)); len(problems) != 0 {
+		t.Fatalf("control: a Linux guest's warm pool is allowed: %v", problems)
 	}
 }
 

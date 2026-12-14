@@ -935,7 +935,7 @@ func TestDrain_RemovesIdleKeepsBusy(t *testing.T) {
 	if containsString(mb.removed, "res-busy") {
 		t.Error("busy runner was removed during drain; its job is still running")
 	}
-	if !s.IsDraining() {
+	if !s.Draining() {
 		t.Error("controller should remain in draining state")
 	}
 }
