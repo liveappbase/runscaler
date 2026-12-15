@@ -130,6 +130,7 @@ type TartHostCoordinator struct {
 	mu           sync.Mutex
 	used         map[int]tartSlot
 	nextID       uint64
+	onReturn     []func()
 }
 
 func NewTartHostCoordinator(macOSLimit int) *TartHostCoordinator {
@@ -157,9 +158,12 @@ func (c *TartHostCoordinator) acquire(ctx context.Context, guest TartGuest) (tar
 	}
 	if err := ctx.Err(); err != nil {
 		if macOS {
-			c.macOSPermits <- struct{}{}
+			c.returnPermit()
 		}
 		return tartSlot{}, err
+	}
+	if macOS {
+		c.kick()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -185,7 +189,23 @@ func (c *TartHostCoordinator) release(slot tartSlot) {
 	delete(c.used, slot.index)
 	c.mu.Unlock()
 	if slot.macOS {
-		c.macOSPermits <- struct{}{}
+		c.returnPermit()
+	}
+}
+
+// returnPermit puts a macOS permit back, then kicks whoever waits for one.
+func (c *TartHostCoordinator) returnPermit() {
+	c.macOSPermits <- struct{}{}
+	c.kick()
+}
+
+// kick runs the OnPermitChange hooks.
+func (c *TartHostCoordinator) kick() {
+	c.mu.Lock()
+	hooks := c.onReturn
+	c.mu.Unlock()
+	for _, f := range hooks {
+		f()
 	}
 }
 
@@ -1043,4 +1063,16 @@ func (p *TartProvider) runnerDiagTail(ctx context.Context, vmName string) string
 		}
 	}
 	return fmt.Sprintf("(no Runner_*.log in %s)", dir)
+}
+
+// MacOSPermitFree reports a free macOS permit now: what the slot pool reads
+// as "a macOS set can use a slot". It takes nothing.
+func (c *TartHostCoordinator) MacOSPermitFree() bool { return len(c.macOSPermits) > 0 }
+
+// OnPermitChange runs f after each macOS permit is taken or back, so the
+// slot pool re-reads "a macOS set can use a slot".
+func (c *TartHostCoordinator) OnPermitChange(f func()) {
+	c.mu.Lock()
+	c.onReturn = append(c.onReturn, f)
+	c.mu.Unlock()
 }

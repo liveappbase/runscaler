@@ -71,7 +71,7 @@ func prepareRunnerImages(ctx context.Context, scaleSets []config.ScaleSetConfig,
 			target := ss
 			target.RunnerImage = image
 			if err := pullDocker(ctx, target); err != nil {
-				return err
+				return &setupError{set: ss.ScaleSetName, err: err}
 			}
 			dockerDone[key] = true
 		}
@@ -84,7 +84,7 @@ func prepareRunnerImages(ctx context.Context, scaleSets []config.ScaleSetConfig,
 			continue
 		}
 		if err := ensureTart(ctx, ss); err != nil {
-			return err
+			return &setupError{set: ss.ScaleSetName, err: err}
 		}
 		tartDone[key] = true
 	}

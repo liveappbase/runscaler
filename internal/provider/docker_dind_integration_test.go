@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -93,10 +94,12 @@ func TestDinDDockerIntegration(t *testing.T) {
 			}
 		}
 	})
-	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: image, Docker: config.DockerConfig{
+	dc := config.DockerConfig{
 		DaemonMode: "dind", SharedVolume: "/shared", SharedVolumeName: sharedName,
 		CacheVolumes: []string{cacheName + ":/home/runner/.cache"},
-	}}, client, slog.New(slog.DiscardHandler))
+	}
+	applyDinDIntegrationEnv(t, &dc)
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: image, Docker: dc}, client, slog.New(slog.DiscardHandler))
 	groups := map[string]bool{}
 	t.Cleanup(func() {
 		for group := range groups {
@@ -177,6 +180,21 @@ func TestDinDDockerIntegration(t *testing.T) {
 			}
 		}
 		must("", "exec", id, "docker", "pull", "busybox:1.37")
+		if dc.DinDNoNewPrivileges {
+			for _, where := range [][]string{{"exec", daemon}, {"exec", id}, {"exec", id, "docker", "run", "--rm", "busybox:1.37"}} {
+				args := append(slices.Clone(where), "grep", "NoNewPrivs", "/proc/self/status")
+				if got := must("", args...); !strings.Contains(got, "1") {
+					t.Fatalf("%v: %s, want NoNewPrivs: 1", where, got)
+				}
+			}
+		}
+		if script := os.Getenv("RUNSCALER_DIND_JOB_SCRIPT"); script != "" && i == 0 {
+			body, err := os.ReadFile(script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Log(must(string(body), "exec", "-i", id, "bash", "-s"))
+		}
 		if i == 0 {
 			must("", "exec", id, "sh", "-c", "printf shared-ok > /shared/probe; printf cache-ok > /home/runner/.cache/probe")
 		}
@@ -299,4 +317,35 @@ func (c *dinDNeverReady) ContainerInspect(ctx context.Context, id string, o dock
 		r.Container.State.Health = &container.Health{Status: container.Starting}
 	}
 	return r, err
+}
+
+// applyDinDIntegrationEnv takes the set's rendered keys, so B1 can widen the
+// capability list one step at a time against the real daemon.
+func applyDinDIntegrationEnv(t *testing.T, dc *config.DockerConfig) {
+	t.Helper()
+	if caps := os.Getenv("RUNSCALER_DIND_CAPABILITIES"); caps != "" {
+		dc.DinDCapabilities = strings.Split(caps, ",")
+	}
+	dc.DinDSeccompProfile = os.Getenv("RUNSCALER_DIND_SECCOMP_PROFILE")
+	dc.DinDNoNewPrivileges = os.Getenv("RUNSCALER_DIND_NO_NEW_PRIVILEGES") == "1"
+	for env, dst := range map[string]*int{"RUNSCALER_DIND_CPU": &dc.DinDCPU, "RUNSCALER_DIND_MEMORY": &dc.DinDMemory} {
+		if v := os.Getenv(env); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				t.Fatalf("%s: %v", env, err)
+			}
+			*dst = n
+		}
+	}
+	if v := os.Getenv("RUNSCALER_DIND_PIDS_LIMIT"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			t.Fatalf("RUNSCALER_DIND_PIDS_LIMIT: %v", err)
+		}
+		dc.DinDPidsLimit = n
+	}
+	ss := config.ScaleSetConfig{ScaleSetName: "integration", RegistrationURL: "https://github.com/o/r", Token: "x", MaxRunners: 1, RunnerImage: "r", Provider: config.DefaultProvider, Docker: *dc}
+	if err := ss.Validate(); err != nil {
+		t.Fatalf("integration keys refused: %v", err)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 
 	"github.com/ysya/runscaler/internal/capacity"
 	"github.com/ysya/runscaler/internal/config"
@@ -33,6 +34,7 @@ func detectTartGuests(ctx context.Context, runtimes []*scaleSetRuntime, detect t
 			logger.Info("Detected Tart guest", slog.String("image", key.image), slog.String("os", guest.String()))
 		}
 		rt.tart.guest, rt.tart.guestKnown = guest, true
+		rt.tart.linux.Store(guest == provider.TartGuestLinux)
 	}
 	return nil
 }
@@ -40,8 +42,8 @@ func detectTartGuests(ctx context.Context, runtimes []*scaleSetRuntime, detect t
 func applyTartGuestLimits(runtimes []*scaleSetRuntime, logger *slog.Logger) []error {
 	var problems []error
 	limit := config.MaxMacOSVMsPerHost
-	totalMin, totalPool := 0, 0
-	invalidMin, invalidPool := false, false
+	totalMin := 0
+	invalidMin := false
 	for _, rt := range runtimes {
 		if rt.tart == nil || !rt.tart.guestKnown || rt.tart.guest != provider.TartGuestMacOS {
 			continue
@@ -56,18 +58,16 @@ func applyTartGuestLimits(runtimes []*scaleSetRuntime, logger *slog.Logger) []er
 			invalidMin = true
 			problems = append(problems, fmt.Errorf("scaleset[%d] %q: min-runners is %d, but its image is a macOS guest and Apple allows %d macOS VMs per host", rt.index, ss.ScaleSetName, ss.MinRunners, limit))
 		}
-		if ss.Tart.PoolSize > limit {
-			invalidPool = true
-			problems = append(problems, fmt.Errorf("scaleset[%d] %q: tart pool-size is %d, but its image is a macOS guest and Apple allows %d macOS VMs per host", rt.index, ss.ScaleSetName, ss.Tart.PoolSize, limit))
+		// A warm VM holds a macOS permit and no slot of the host's pool, so
+		// a cold start holding the last slot could wait on its permit for
+		// ever. This fork runs no macOS warm pool.
+		if ss.Tart.PoolSize > 0 {
+			problems = append(problems, fmt.Errorf("scaleset[%d] %q: tart pool-size is %d, but this fork needs 0 on a macOS guest: a warm VM holds a macOS permit outside the host's slot pool", rt.index, ss.ScaleSetName, ss.Tart.PoolSize))
 		}
 		totalMin += ss.MinRunners
-		totalPool += ss.Tart.PoolSize
 	}
 	if totalMin > limit && !invalidMin {
 		problems = append(problems, fmt.Errorf("combined min-runners of macOS guest scale sets is %d, exceeding Apple's limit of %d macOS VMs per host", totalMin, limit))
-	}
-	if totalPool > limit && !invalidPool {
-		problems = append(problems, fmt.Errorf("combined tart pool-size of macOS guest scale sets is %d, exceeding Apple's limit of %d macOS VMs per host", totalPool, limit))
 	}
 	return problems
 }
@@ -76,16 +76,18 @@ func effectiveConcurrent(cfg config.Config, runtimes []*scaleSetRuntime) int {
 	if cfg.Concurrent > 0 {
 		return cfg.Concurrent
 	}
+	// Saturating at MaxInt32 (the wire bound): a wrapped, non-positive
+	// total would read as unlimited.
 	total := 0
 	for _, rt := range runtimes {
-		total += rt.maxRunners
+		total = min(total+min(max(rt.maxRunners, 0), math.MaxInt32), math.MaxInt32)
 	}
 	return total
 }
 
 func registerCapacity(broker *capacity.Broker, runtimes []*scaleSetRuntime) {
 	for _, rt := range runtimes {
-		rt.capacity = broker.Register(fmt.Sprintf("%d:%s", rt.index, rt.config.ScaleSetName), rt.config.MinRunners)
+		rt.capacity = broker.Register(fmt.Sprintf("%d:%s", rt.index, rt.config.ScaleSetName), rt.config.MinRunners, rt.capacityOptions()...)
 	}
 }
 

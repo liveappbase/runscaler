@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -50,7 +51,23 @@ func (ss *ScaleSetConfig) validateDockerDaemon(mounts []CacheVolumeMount) error 
 		return fmt.Errorf("docker dind resource limits must be >= 0")
 	}
 	if ss.DockerDaemonMode() != "dind" {
+		if len(dc.DinDCapabilities) > 0 || dc.DinDSeccompProfile != "" || dc.DinDNoNewPrivileges {
+			return fmt.Errorf("docker dind-capabilities, dind-seccomp-profile and dind-no-new-privileges need daemon-mode = \"dind\"")
+		}
 		return nil
+	}
+	for _, c := range dc.DinDCapabilities {
+		if _, ok := linuxCapabilities[NormalizeCapability(c)]; !ok {
+			return fmt.Errorf("docker dind-capabilities: unknown capability %q", c)
+		}
+	}
+	if p := dc.DinDSeccompProfile; p != "" {
+		if len(dc.DinDCapabilities) == 0 {
+			return fmt.Errorf("docker dind-seccomp-profile needs dind-capabilities (a privileged daemon has no seccomp)")
+		}
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("docker dind-seccomp-profile must be a clean absolute path")
+		}
 	}
 	if dc.Network == "host" || strings.HasPrefix(dc.Network, "container:") {
 		return fmt.Errorf("docker dind network must use a private namespace; host and container: modes are unsupported")
@@ -82,4 +99,21 @@ func (ss *ScaleSetConfig) validateDockerDaemon(mounts []CacheVolumeMount) error 
 
 func dockerPathsOverlap(a, b string) bool {
 	return a == b || a == "/" || b == "/" || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// NormalizeCapability returns the Docker spelling of a capability name.
+func NormalizeCapability(c string) string {
+	return strings.TrimPrefix(strings.ToUpper(c), "CAP_")
+}
+
+var linuxCapabilities = map[string]struct{}{}
+
+func init() {
+	for _, c := range strings.Fields(`CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP
+		LINUX_IMMUTABLE NET_BIND_SERVICE NET_BROADCAST NET_ADMIN NET_RAW IPC_LOCK IPC_OWNER SYS_MODULE SYS_RAWIO
+		SYS_CHROOT SYS_PTRACE SYS_PACCT SYS_ADMIN SYS_BOOT SYS_NICE SYS_RESOURCE SYS_TIME SYS_TTY_CONFIG MKNOD
+		LEASE AUDIT_WRITE AUDIT_CONTROL SETFCAP MAC_OVERRIDE MAC_ADMIN SYSLOG WAKE_ALARM BLOCK_SUSPEND AUDIT_READ
+		PERFMON BPF CHECKPOINT_RESTORE`) {
+		linuxCapabilities[c] = struct{}{}
+	}
 }

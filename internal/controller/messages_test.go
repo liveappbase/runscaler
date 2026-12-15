@@ -21,6 +21,7 @@ type fakeAcquirer struct {
 	calls  [][]int64
 	err    error
 	before func()
+	grant  func([]int64) []int64 // what GitHub gives (default: all)
 }
 
 func (f *fakeAcquirer) AcquireJobs(_ context.Context, requestIDs []int64) ([]int64, error) {
@@ -30,6 +31,9 @@ func (f *fakeAcquirer) AcquireJobs(_ context.Context, requestIDs []int64) ([]int
 	}
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.grant != nil {
+		return f.grant(requestIDs), nil
 	}
 	return requestIDs, nil
 }
@@ -105,7 +109,9 @@ func TestMessageHandlerInitialStatisticsSetDemand(t *testing.T) {
 	}
 }
 
-func TestMessageHandlerAcquiresOfferedJobsBeforeUpdatingDemand(t *testing.T) {
+// The message's statistics are applied before its offered jobs are
+// acquired, so the slot pool sees an unmet assignment before the RPC.
+func TestMessageHandlerAppliesDemandBeforeAcquiring(t *testing.T) {
 	h, s, acquirer, _ := newTestMessageHandler(t, 0, 5)
 	ctx := context.Background()
 	if err := h.Scale(ctx, initialMessage(0)); err != nil {
@@ -126,16 +132,18 @@ func TestMessageHandlerAcquiresOfferedJobsBeforeUpdatingDemand(t *testing.T) {
 	if want := [][]int64{{101, 102}}; !reflect.DeepEqual(acquirer.calls, want) {
 		t.Errorf("AcquireJobs calls = %v, want %v", acquirer.calls, want)
 	}
-	if targetAtAcquire != 0 {
-		t.Errorf("target runners while acquiring = %d, want 0: jobs must be acquired before demand changes", targetAtAcquire)
+	if targetAtAcquire != 2 {
+		t.Errorf("target runners while acquiring = %d, want 2: the message's statistics apply before its acquire", targetAtAcquire)
 	}
 	if got := s.targetRunnerCount(); got != 2 {
 		t.Errorf("target runners = %d, want 2", got)
 	}
 }
 
-// A failed acquire must leave the message unprocessed. The listener does not
-// ack it, so it arrives again and is handled from the start.
+// A failed acquire leaves the message unacked, so it arrives again, through
+// the next session's handler. Its start and desired count are applied
+// already; the redelivery acquires again and does not apply the start
+// twice.
 func TestMessageHandlerAcquireFailureLeavesMessageForRedelivery(t *testing.T) {
 	h, s, acquirer, recorder := newTestMessageHandler(t, 0, 5)
 	ctx := context.Background()
@@ -158,18 +166,19 @@ func TestMessageHandlerAcquireFailureLeavesMessageForRedelivery(t *testing.T) {
 	if err := h.Scale(ctx, msg); !errors.Is(err, errAcquire) {
 		t.Fatalf("Scale() error = %v, want the acquire error", err)
 	}
-	if got := s.targetRunnerCount(); got != 1 {
-		t.Errorf("target runners after failed acquire = %d, want 1", got)
+	if got := s.targetRunnerCount(); got != 2 {
+		t.Errorf("target runners after failed acquire = %d, want 2", got)
 	}
-	if phase, _ := s.instances.phase("runner-abc"); phase != instanceIdle {
-		t.Errorf("runner phase after failed acquire = %v, want idle", phase)
+	if phase, _ := s.instances.phase("runner-abc"); phase != instanceBusy {
+		t.Errorf("runner phase after failed acquire = %v, want busy", phase)
 	}
-	if got := recorder.Snapshot().JobsStarted; got != 0 {
-		t.Errorf("jobs started after failed acquire = %d, want 0", got)
+	if got := recorder.Snapshot().JobsStarted; got != 1 {
+		t.Errorf("jobs started after failed acquire = %d, want 1", got)
 	}
 
 	acquirer.err = nil
-	if err := h.Scale(ctx, msg); err != nil {
+	next := NewMessageHandler(acquirer, s, recorder, slog.New(slog.DiscardHandler))
+	if err := next.Scale(ctx, msg); err != nil {
 		t.Fatalf("Scale(redelivered) error: %v", err)
 	}
 	if want := [][]int64{{201}, {201}}; !reflect.DeepEqual(acquirer.calls, want) {
@@ -182,7 +191,7 @@ func TestMessageHandlerAcquireFailureLeavesMessageForRedelivery(t *testing.T) {
 		t.Errorf("runner phase after redelivery = %v, want busy", phase)
 	}
 	if got := recorder.Snapshot().JobsStarted; got != 1 {
-		t.Errorf("jobs started after redelivery = %d, want 1", got)
+		t.Errorf("jobs started after redelivery = %d, want 1: the start was applied once", got)
 	}
 }
 
@@ -326,8 +335,10 @@ func TestSDKListenerAcksMessageOnlyAfterJobsAreAcquired(t *testing.T) {
 	if want := []int{1}; !reflect.DeepEqual(second.acked, want) {
 		t.Errorf("acked messages = %v, want %v", second.acked, want)
 	}
-	if got := s.targetRunnerCount(); got != 1 {
-		t.Errorf("target runners = %d, want 1", got)
+	// The redelivery applies no statistics: the second session's initial
+	// statistics (0 assigned) stand, not the message's older 1.
+	if got := s.targetRunnerCount(); got != 0 {
+		t.Errorf("target runners = %d, want 0", got)
 	}
 }
 

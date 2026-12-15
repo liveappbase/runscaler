@@ -19,6 +19,9 @@ type RuntimeStatus struct {
 	LastFailure              *FailureSummary `json:"last_failure,omitempty"`
 	RetryState               string          `json:"retry_state,omitempty"`
 	NextRetryAt              time.Time       `json:"next_retry_at,omitzero"`
+	// ExpiredAcquisitions counts acquired jobs that no statistics, start or
+	// completion confirmed within 10 minutes; they left demand.
+	ExpiredAcquisitions int64 `json:"expired_acquisitions"`
 }
 
 type FailureSummary struct {

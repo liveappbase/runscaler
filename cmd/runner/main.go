@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
-	"github.com/actions/scaleset/listener"
 	"github.com/google/uuid"
 	dockerclient "github.com/moby/moby/client"
 	"github.com/spf13/cobra"
@@ -34,9 +33,9 @@ import (
 	"github.com/ysya/runscaler/internal/layout"
 	runnerlock "github.com/ysya/runscaler/internal/lock"
 	"github.com/ysya/runscaler/internal/metrics"
+	"github.com/ysya/runscaler/internal/poll"
 	"github.com/ysya/runscaler/internal/provider"
 	"github.com/ysya/runscaler/internal/regsweep"
-	"github.com/ysya/runscaler/internal/versioncheck"
 )
 
 var (
@@ -181,14 +180,14 @@ var startManager = func(cmd *cobra.Command) error {
 	runCtx, cancelRun := context.WithCancel(cmd.Context())
 	defer cancelRun()
 
-	drain := make(chan struct{})
+	drain := newDrainSignal()
 	sigCh := make(chan os.Signal, 3)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer signal.Stop(sigCh)
 
 	signalCtx, stopSignals := context.WithCancel(cmd.Context())
 	defer stopSignals()
-	go handleShutdownSignals(signalCtx, sigCh, func() { close(drain) }, cancelRun, func() {
+	go handleShutdownSignals(signalCtx, sigCh, drain.request, cancelRun, func() {
 		fmt.Fprintln(os.Stderr, "\nForce exit")
 		os.Exit(1)
 	})
@@ -290,7 +289,7 @@ jobs — scaling runners up and down until interrupted.`,
 	},
 }
 
-func runManager(ctx context.Context, cfg config.Config, drain <-chan struct{}) error {
+func runManager(ctx context.Context, cfg config.Config, drain *drainSignal) error {
 	if err := cfg.ValidateGlobal(); err != nil {
 		return fmt.Errorf("invalid global configuration: %w", err)
 	}
@@ -417,157 +416,195 @@ func runManager(ctx context.Context, cfg config.Config, drain <-chan struct{}) e
 	if logFile != nil {
 		pullOutput = io.MultiWriter(os.Stdout, logFile)
 	}
-	if err := prepareRunnerImages(ctx, scaleSets,
-		func(ctx context.Context, ss config.ScaleSetConfig) error {
+	cloneFloors := tartCloneFloors(scaleSets)
+	prepare := imagePrepare(scaleSets, runtimes, imagePullers{
+		docker: func(ctx context.Context, ss config.ScaleSetConfig) error {
 			return pullDockerRunnerImage(ctx, ss, dockerClients, pullOutput, logger)
 		},
-		func(ctx context.Context, ss config.ScaleSetConfig) error {
+		tart: func(ctx context.Context, ss config.ScaleSetConfig) error {
 			return ensureTartRunnerImage(ctx, ss, logger)
-		}); err != nil {
-		return err
-	}
+		},
+		detect: func(ctx context.Context, home, image string) (provider.TartGuest, error) {
+			return provider.DetectTartGuest(ctx, provider.TartCommandRunner(home), home, image, cloneFloors[home])
+		},
+	}, logger)
 
-	cloneFloors := tartCloneFloors(scaleSets)
-	detect := func(ctx context.Context, home, image string) (provider.TartGuest, error) {
-		return provider.DetectTartGuest(ctx, provider.TartCommandRunner(home), home, image, cloneFloors[home])
+	var permits permitSource
+	if tartCoordinator != nil {
+		permits = tartCoordinator
 	}
-	if err := detectTartGuests(ctx, runtimes, detect, logger); err != nil {
-		return err
-	}
-	if problems := applyTartGuestLimits(runtimes, logger); len(problems) > 0 {
-		return errors.Join(problems...)
-	}
+	// Start health check server: once the slot pool serves, before the image
+	// preparation, so a retried image pull shows in /healthz.
+	var healthServer *health.HealthServer
+	seq := startSequence{
+		cfg: cfg, runtimes: runtimes, permits: permits, slots: defaultSlotPoolDeps(logger), drain: drain, logger: logger,
+		health: func(capacityBroker *capacity.Broker, poolStatus *poolHealth) (*health.HealthServer, func(), error) {
+			if cfg.HealthPort <= 0 {
+				return nil, func() {}, nil
+			}
+			hs := health.NewHealthServer(cfg.HealthPort, version, logger)
+			hs.SetCapacityProvider(func() health.CapacityStatus { return poolStatus.status(capacityBroker) })
+			ln, err := net.Listen("tcp", net.JoinHostPort(cfg.HealthAddress, fmt.Sprintf("%d", cfg.HealthPort)))
+			if err != nil {
+				return nil, func() {}, fmt.Errorf("failed to start health server on port %d: %w", cfg.HealthPort, err)
+			}
+			go func() {
+				if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
+					logger.Error("Health server error", slog.Any("error", err))
+				}
+			}()
+			logger.Info("Health check server started", slog.String("address", cfg.HealthAddress), slog.Int("port", cfg.HealthPort))
+			healthServer = hs
+			return hs, func() { _ = hs.Shutdown(context.WithoutCancel(ctx)) }, nil
+		},
+		services: func(capacityBroker *capacity.Broker, poolStatus *poolHealth) (managerDeps, func(), error) {
+			var cleanups []func()
+			cleanup := func() {
+				for i := len(cleanups) - 1; i >= 0; i-- {
+					cleanups[i]()
+				}
+			}
+			// Keep the local Results receiver available until every scale set finishes
+			// draining. Its separate listener has no streaming write timeout.
+			var nativeCache *actionscache.Service
+			if cfg.ActionsCache.Enabled {
+				var err error
+				nativeCache, err = actionscache.NewService(cfg.ActionsCache, logger)
+				if err != nil {
+					return managerDeps{}, cleanup, fmt.Errorf("native cache startup: %w", err)
+				}
+				cleanups = append(cleanups, func() {
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					if err := nativeCache.Shutdown(shutdownCtx); err != nil {
+						logger.Error("Native cache shutdown failed", slog.Any("error", err))
+					}
+				})
+				if err := nativeCache.Start(ctx); err != nil {
+					return managerDeps{}, cleanup, fmt.Errorf("native cache startup: %w", err)
+				}
+				logger.Info("Native Actions cache started", slog.String("address", cfg.ActionsCache.ListenAddress))
+			}
 
-	if cfg.DryRun {
-		logger.Info("Dry run complete — configuration and connectivity are valid",
-			slog.Int("scaleSetCount", len(scaleSets)),
+			// The health server started before the image preparation (seq.health).
+			if healthServer != nil && nativeCache != nil {
+				healthServer.SetCacheProvider(func() health.CacheStatus {
+					status := nativeCache.Status()
+					return health.CacheStatus{Enabled: true, Ready: status.Ready, Degraded: status.Degraded, Entries: status.Entries, Bytes: status.Bytes, RetentionTargetBytes: cfg.ActionsCache.MaxSizeBytes}
+				})
+			}
+
+			// Build every cachestore.CacheStore exactly once — keyed by socket (and,
+			// for Tart, by TART_HOME) rather than flattened up front, so the
+			// sweepers below can address a specific store directly instead of
+			// searching a flat list by Name() (not socket-qualified — see
+			// dockerSocketStores' doc comment — so ambiguous once more than one
+			// Docker socket is configured). Both the sweepers and the disk guard
+			// reclaim through these exact same instances: constructing them twice
+			// (once for the guard's flat list, once more for sweeper-wiring) would
+			// also log every "Conflicting ... settings" warning twice at
+			// startup. buildCacheStores (used by callers outside runManager(),
+			// e.g. `runner cache`) is intentionally not called here for the same
+			// reason.
+			//
+			// Cleanup ownership is per daemon. Group scale sets so distinct sockets
+			// never share a client or a global-daemon sweeper.
+			dockerSets := groupDockerScaleSets(scaleSets)
+			storesBySocket := make(map[string]dockerSocketStores, len(dockerSets))
+			for socket, sets := range dockerSets {
+				storesBySocket[socket] = dockerCacheStoresForSocket(sets, dockerClients[socket], logger)
+			}
+			tartTargets := tartCacheStores(scaleSets, logger)
+
+			var cacheStores []cachestore.CacheStore
+			for _, socketStores := range storesBySocket {
+				cacheStores = append(cacheStores, socketStores.flatten()...)
+				startSharedVolumeCleanup(ctx, socketStores.sharedVolume, logger)
+				startBuildxCleanup(ctx, socketStores, logger)
+				startDockerPrune(ctx, socketStores, logger)
+			}
+			for _, t := range tartTargets {
+				cacheStores = append(cacheStores, t.store)
+			}
+
+			// Wire the health endpoint's disk section to the same cacheStores set
+			// the guard reclaims from — statfs only, never Measure (see
+			// health.DiskStatus's doc comment: /healthz can be polled, so this must
+			// stay cheap on every call, unlike 'runner cache').
+			if healthServer != nil {
+				healthServer.SetDiskProvider(func() []health.DiskStatus { return diskStatusesFor(cacheStores) })
+			}
+
+			// Start periodic Tart cache cleanup (one sweeper per unique TART_HOME, so
+			// scalesets sharing a TART_HOME share a sweeper and won't race).
+			startTartCacheCleanup(ctx, tartTargets, logger)
+
+			// Start the periodic disk-pressure guard over every store built above.
+			// The same *diskguard.Guard is threaded into each scale set below as
+			// its pre-job-start check (see runScaleSetController, controller.WithDiskChecker)
+			// instead of constructing a second one.
+			guard := startDiskGuard(ctx, cacheStores, cfg, logger)
+			return managerDeps{drain: drain.done(), drainTimeout: cfg.EffectiveDrainTimeout(), health: healthServer, guard: guard, diagnostics: diagnosticStore, captureLogs: cfg.Diagnostics.CaptureLogs,
+				nativeCache: nativeCache, console: console, logFile: logFile}, cleanup, nil
+		},
+	}
+	return startWithImages(ctx, cfg.DryRun, seq, prepare)
+}
+
+// imagePullers pull the runner images and read a Tart image's guest.
+type imagePullers struct {
+	docker, tart func(context.Context, config.ScaleSetConfig) error
+	detect       tartGuestDetector
+}
+
+// imagePrepare pulls every image and reads each Tart image's guest: work
+// that must not keep the slot pool from serving.
+func imagePrepare(scaleSets []config.ScaleSetConfig, runtimes []*scaleSetRuntime, p imagePullers, logger *slog.Logger) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := prepareRunnerImages(ctx, scaleSets, p.docker, p.tart); err != nil {
+			return err
+		}
+		if err := detectTartGuests(ctx, runtimes, p.detect, logger); err != nil {
+			return err
+		}
+		if problems := applyTartGuestLimits(runtimes, logger); len(problems) > 0 {
+			return errors.Join(problems...)
+		}
+		return nil
+	}
+}
+
+// startWithImages runs the start sequence, which pulls the images only
+// once the slot pool serves; a dry run only prepares.
+func startWithImages(ctx context.Context, dryRun bool, seq startSequence, prepare func(context.Context) error) error {
+	if dryRun {
+		if err := prepare(ctx); err != nil {
+			return err
+		}
+		seq.logger.Info("Dry run complete — configuration and connectivity are valid",
+			slog.Int("scaleSetCount", len(seq.runtimes)),
 		)
 		return nil
 	}
+	seq.prepare = prepare
+	return seq.start(ctx)
+}
 
-	// Keep the local Results receiver available until every scale set finishes
-	// draining. Its separate listener has no streaming write timeout.
-	var nativeCache *actionscache.Service
-	if cfg.ActionsCache.Enabled {
-		var err error
-		nativeCache, err = actionscache.NewService(cfg.ActionsCache, logger)
-		if err != nil {
-			return fmt.Errorf("native cache startup: %w", err)
-		}
-		defer func() {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := nativeCache.Shutdown(shutdownCtx); err != nil {
-				logger.Error("Native cache shutdown failed", slog.Any("error", err))
-			}
-		}()
-		if err := nativeCache.Start(ctx); err != nil {
-			return fmt.Errorf("native cache startup: %w", err)
-		}
-		logger.Info("Native Actions cache started", slog.String("address", cfg.ActionsCache.ListenAddress))
-	}
-
-	// Start health check server
-	var healthServer *health.HealthServer
-	if cfg.HealthPort > 0 {
-		healthServer = health.NewHealthServer(cfg.HealthPort, version, logger)
-		if nativeCache != nil {
-			healthServer.SetCacheProvider(func() health.CacheStatus {
-				status := nativeCache.Status()
-				return health.CacheStatus{Enabled: true, Ready: status.Ready, Degraded: status.Degraded, Entries: status.Entries, Bytes: status.Bytes, RetentionTargetBytes: cfg.ActionsCache.MaxSizeBytes}
-			})
-		}
-		ln, err := net.Listen("tcp", net.JoinHostPort(cfg.HealthAddress, fmt.Sprintf("%d", cfg.HealthPort)))
-		if err != nil {
-			return fmt.Errorf("failed to start health server on port %d: %w", cfg.HealthPort, err)
-		}
-		go func() {
-			if err := healthServer.Serve(ln); err != nil && err != http.ErrServerClosed {
-				logger.Error("Health server error", slog.Any("error", err))
-			}
-		}()
-		defer func() { _ = healthServer.Shutdown(context.WithoutCancel(ctx)) }()
-		logger.Info("Health check server started", slog.String("address", cfg.HealthAddress), slog.Int("port", cfg.HealthPort))
-	}
-
-	// Build every cachestore.CacheStore exactly once — keyed by socket (and,
-	// for Tart, by TART_HOME) rather than flattened up front, so the
-	// sweepers below can address a specific store directly instead of
-	// searching a flat list by Name() (not socket-qualified — see
-	// dockerSocketStores' doc comment — so ambiguous once more than one
-	// Docker socket is configured). Both the sweepers and the disk guard
-	// reclaim through these exact same instances: constructing them twice
-	// (once for the guard's flat list, once more for sweeper-wiring) would
-	// also log every "Conflicting ... settings" warning twice at
-	// startup. buildCacheStores (used by callers outside runManager(),
-	// e.g. `runner cache`) is intentionally not called here for the same
-	// reason.
-	//
-	// Cleanup ownership is per daemon. Group scale sets so distinct sockets
-	// never share a client or a global-daemon sweeper.
-	dockerSets := groupDockerScaleSets(scaleSets)
-	storesBySocket := make(map[string]dockerSocketStores, len(dockerSets))
-	for socket, sets := range dockerSets {
-		storesBySocket[socket] = dockerCacheStoresForSocket(sets, dockerClients[socket], logger)
-	}
-	tartTargets := tartCacheStores(scaleSets, logger)
-
-	var cacheStores []cachestore.CacheStore
-	for _, socketStores := range storesBySocket {
-		cacheStores = append(cacheStores, socketStores.flatten()...)
-		startSharedVolumeCleanup(ctx, socketStores.sharedVolume, logger)
-		startBuildxCleanup(ctx, socketStores, logger)
-		startDockerPrune(ctx, socketStores, logger)
-	}
-	for _, t := range tartTargets {
-		cacheStores = append(cacheStores, t.store)
-	}
-
-	// Wire the health endpoint's disk section to the same cacheStores set
-	// the guard reclaims from — statfs only, never Measure (see
-	// health.DiskStatus's doc comment: /healthz can be polled, so this must
-	// stay cheap on every call, unlike 'runner cache').
-	if healthServer != nil {
-		healthServer.SetDiskProvider(func() []health.DiskStatus { return diskStatusesFor(cacheStores) })
-	}
-
-	// Start periodic Tart cache cleanup (one sweeper per unique TART_HOME, so
-	// scalesets sharing a TART_HOME share a sweeper and won't race).
-	startTartCacheCleanup(ctx, tartTargets, logger)
-
-	// Start the periodic disk-pressure guard over every store built above.
-	// The same *diskguard.Guard is threaded into each scale set below as
-	// its pre-job-start check (see runScaleSetController, controller.WithDiskChecker)
-	// instead of constructing a second one.
-	guard := startDiskGuard(ctx, cacheStores, cfg, logger)
-	capacityLimit := effectiveConcurrent(cfg, runtimes)
-	capacityBroker := capacity.NewBroker(capacityLimit)
-	registerCapacity(capacityBroker, runtimes)
-	if healthServer != nil {
-		healthServer.SetCapacityProvider(func() health.CapacityStatus {
-			return health.CapacityStatus{Limit: capacityBroker.Limit(), InUse: capacityBroker.InUse()}
-		})
-	}
-
+// runScaleSets makes the first GitHub calls: the version check and every
+// scale set's controller.
+func runScaleSets(ctx context.Context, cfg config.Config, runtimes []*scaleSetRuntime, deps managerDeps, logger *slog.Logger) error {
+	nativeCache, console, logFile := deps.nativeCache, deps.console, deps.logFile
 	logger.Info("Starting scale sets",
-		slog.Int("count", len(scaleSets)),
-		slog.Int("concurrent", capacityLimit),
+		slog.Int("count", len(runtimes)),
+		slog.Int("concurrent", effectiveConcurrent(cfg, runtimes)),
 	)
 
 	// Non-blocking version check at startup
-	go func() {
-		release, err := versioncheck.Latest(ctx)
-		if err != nil {
-			return
-		}
-		if versioncheck.IsNewer(version, release.TagName) {
-			logAvailableUpdate(logger, version, release.TagName)
-		}
-	}()
+	go deps.checkVersion(ctx, logger)
 
 	// Run each scale set in its own goroutine
 	var wg sync.WaitGroup
-	errs := make(chan error, len(scaleSets)+1)
+	errs := make(chan error, len(runtimes)+1)
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	var cacheMonitorDone <-chan struct{}
@@ -575,7 +612,6 @@ func runManager(ctx context.Context, cfg config.Config, drain <-chan struct{}) e
 		cacheMonitorDone = watchNativeCacheFailure(runCtx, nativeCache.Failures(), cancelRun, errs)
 	}
 
-	deps := managerDeps{drain: drain, drainTimeout: cfg.EffectiveDrainTimeout(), health: healthServer, guard: guard, diagnostics: diagnosticStore, captureLogs: cfg.Diagnostics.CaptureLogs}
 	for _, rt := range runtimes {
 		wg.Add(1)
 		go func() {
@@ -636,15 +672,29 @@ func watchNativeCacheFailure(ctx context.Context, failures <-chan error, cancelR
 // pre-job-start check, see controller.WithDiskChecker below.
 func runScaleSetController(ctx context.Context, deps managerDeps, rt *scaleSetRuntime) error {
 	// Create scaleset client
-	scalesetClient, err := rt.config.NewScalesetClient(rt.logger)
+	scalesetClient, err := deps.client(rt)
 	if err != nil {
 		return fmt.Errorf("failed to create scaleset client: %w", err)
 	}
 
 	// The scale set is registered once and kept across restarts (see
 	// ensureScaleSet), so it is deliberately not deleted on exit.
-	scaleSet, err := ensureScaleSet(ctx, scalesetClient, rt.config, rt.logger)
-	if err != nil {
+	var scaleSet *scaleset.RunnerScaleSet
+	const registerStep = "register the scale set"
+	stopped, err := retrySetup(ctx, deps.drain, deps.retrySetup, deps.setupRetry, rt.logger, registerStep, func(ctx context.Context) error {
+		var err error
+		scaleSet, err = ensureScaleSet(ctx, scalesetClient, rt.config, rt.logger)
+		// /healthz names a set whose setup is retried; /readyz is 503.
+		if deps.health != nil {
+			if err != nil {
+				deps.health.MarkSetupFailing(rt.config.ScaleSetName, registerStep, err.Error())
+			} else {
+				deps.health.ClearSetupFailing(rt.config.ScaleSetName)
+			}
+		}
+		return err
+	})
+	if stopped || err != nil {
 		return err
 	}
 
@@ -662,7 +712,7 @@ func runScaleSetController(ctx context.Context, deps managerDeps, rt *scaleSetRu
 	if deps.guard != nil {
 		controllerOpts = append(controllerOpts, controller.WithDiskChecker(deps.guard))
 	}
-	controllerOpts = append(controllerOpts, controller.WithCapacityAllocator(rt.capacity))
+	controllerOpts = append(controllerOpts, controller.WithCapacityAllocator(rt.capacity), controller.WithStateChange(rt.notifyChange))
 	controllerOpts = append(controllerOpts, controller.WithDiagnostics(deps.diagnostics, rt.config.ScaleSetName, rt.config.Provider, rt.config.Token), controller.WithRetry(rt.config.EffectiveRetry()))
 
 	// The sweeper exists before the controller so that the controller can
@@ -711,6 +761,20 @@ func runScaleSetController(ctx context.Context, deps managerDeps, rt *scaleSetRu
 		defer deps.health.UnregisterController(rt.config.ScaleSetName)
 	}
 
+	// Each poll tells GitHub only the slots this set can get now.
+	stats := &poll.Stats{}
+	advertised := pollAdvertised(rt.capacity, s.OwnInUse, rt.maxRunners)
+	if deps.health != nil {
+		class := rt.config.Priority
+		if class == "" {
+			class = "normal"
+		}
+		deps.health.RegisterPool(rt.config.ScaleSetName, func() health.PoolSetStatus {
+			return health.PoolSetStatus{Class: class, AdvertisedCapacity: int(stats.Advertised.Load()), RePolls: stats.RePolls.Load(),
+				RateLimited: stats.RateLimited.Load(), ServerErrors: stats.ServerErrors.Load(), AcquiresAtZero: stats.AcquiresAtZero.Load()}
+		})
+	}
+
 	// Session ID for message session
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -731,7 +795,7 @@ func runScaleSetController(ctx context.Context, deps managerDeps, rt *scaleSetRu
 		if deps.health != nil {
 			deps.health.MarkDisconnected(rt.config.ScaleSetName, "connecting")
 		}
-		listenErr := listenOnce(listenCtx, scalesetClient, scaleSet.ID, sessionID, rt.maxRunners, s, recorder, rt.logger, func() {
+		listenErr := listenOnce(listenCtx, scalesetClient, scaleSet.ID, sessionID, pollSeam{advertised, rt.changes, stats, rt.capacity}, s, recorder, rt.logger, func() {
 			if deps.health != nil {
 				deps.health.MarkConnected(rt.config.ScaleSetName)
 			}
@@ -890,10 +954,20 @@ func validateScaleSetCollectionProblems(scaleSets []config.ScaleSetConfig) []err
 	return problems
 }
 
+// pollSeam is what a set's poll loop reads and tells: its advertised value,
+// the change signal, the healthz counters, and the slot pool, which hears
+// each poll (the hold after a freed slot waits for one).
+type pollSeam struct {
+	advertised func() (int, uint64)
+	changes    <-chan struct{}
+	stats      *poll.Stats
+	watch      *capacity.Allocator
+}
+
 // listenOnce creates a message session and listener, then runs until
 // disconnection or context cancellation. Callers retry on transient errors.
-func listenOnce(ctx context.Context, client *scaleset.Client, scaleSetID int, sessionID string, maxRunners int, s *controller.ScaleSetController, recorder *metrics.Recorder, logger *slog.Logger, onReady func()) error {
-	sessionClient, err := client.MessageSessionClient(ctx, scaleSetID, sessionID)
+func listenOnce(ctx context.Context, client setClient, scaleSetID int, sessionID string, ps pollSeam, s *controller.ScaleSetController, recorder *metrics.Recorder, logger *slog.Logger, onReady func()) error {
+	sessionClient, err := client.openSession(ctx, scaleSetID, sessionID)
 	if err != nil {
 		return fmt.Errorf("failed to create message session: %w", err)
 	}
@@ -905,17 +979,15 @@ func listenOnce(ctx context.Context, client *scaleset.Client, scaleSetID int, se
 		}
 	}()
 
-	l, err := listener.New(sessionClient, listener.Config{
-		ScaleSetID: scaleSetID,
-		MaxRunners: maxRunners,
-		Logger:     logger,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create listener: %w", err)
-	}
 	if onReady != nil {
 		onReady()
 	}
-
-	return l.Run(ctx, controller.NewMessageHandler(sessionClient, s, recorder, logger))
+	l := &poll.Loop{
+		Client: sessionClient, Scaler: controller.NewMessageHandler(sessionClient, s, recorder, logger),
+		Advertised: ps.advertised, Changes: ps.changes, Stats: ps.stats, Logger: logger, Draining: s.Draining,
+	}
+	if ps.watch != nil {
+		l.Watch = ps.watch
+	}
+	return l.Run(ctx)
 }

@@ -2,9 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -12,6 +14,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	dockerclient "github.com/moby/moby/client"
+
+	"github.com/ysya/runscaler/internal/config"
 )
 
 func (p *DockerProvider) persistentMounts() []mount.Mount {
@@ -60,8 +64,8 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	init, err := client.ContainerCreate(ctx, dockerclient.ContainerCreateOptions{
 		Name: prefix + "-init", Platform: p.platform,
 		Config: &container.Config{
-			Image: p.runnerImage, User: "runner", Entrypoint: []string{"sh", "-c"},
-			Cmd:    []string{`sudo chown 1001:123 /dind-work /dind-externals && cp -a /home/runner/externals/. /dind-externals/`},
+			Image: p.runnerImage, User: "0", Entrypoint: []string{"sh", "-c"},
+			Cmd:    []string{`chown 1001:123 /dind-work /dind-externals && cp -a /home/runner/externals/. /dind-externals/`},
 			Labels: dindLabels(instance, "init"),
 		},
 		HostConfig: &container.HostConfig{
@@ -97,7 +101,10 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 		limit := p.dindConfig.DinDPidsLimit
 		limits.PidsLimit = &limit
 	}
-	daemonHost := &container.HostConfig{Privileged: true, Mounts: daemonMounts, Resources: limits}
+	daemonHost := &container.HostConfig{Mounts: daemonMounts, Resources: limits}
+	if err := p.applyDinDDaemonSecurity(daemonHost); err != nil {
+		return "", err
+	}
 	if p.network != "" {
 		daemonHost.NetworkMode = container.NetworkMode(p.network)
 	}
@@ -158,6 +165,36 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	}
 	p.logger.Debug("Runner started with private Docker daemon", slog.String("name", name), slog.String("containerID", runner.ID), slog.String("instance", instance))
 	return runner.ID, nil
+}
+
+// applyDinDDaemonSecurity keeps today's privileged daemon unless the set lists
+// capabilities; then the daemon gets exactly those, the set's seccomp profile
+// and unmasked /proc paths.
+func (p *DockerProvider) applyDinDDaemonSecurity(h *container.HostConfig) error {
+	dc := p.dindConfig
+	if dc.DinDNoNewPrivileges {
+		h.SecurityOpt = append(h.SecurityOpt, "no-new-privileges=true")
+	}
+	if len(dc.DinDCapabilities) == 0 {
+		h.Privileged = true
+		return nil
+	}
+	h.CapDrop = []string{"ALL"}
+	for _, c := range dc.DinDCapabilities {
+		h.CapAdd = append(h.CapAdd, config.NormalizeCapability(c))
+	}
+	h.MaskedPaths, h.ReadonlyPaths = []string{}, []string{}
+	if dc.DinDSeccompProfile != "" {
+		profile, err := os.ReadFile(dc.DinDSeccompProfile)
+		if err != nil {
+			return fmt.Errorf("read DinD seccomp profile: %w", err)
+		}
+		if !json.Valid(profile) {
+			return fmt.Errorf("DinD seccomp profile %s is not JSON", dc.DinDSeccompProfile)
+		}
+		h.SecurityOpt = append(h.SecurityOpt, "seccomp="+string(profile))
+	}
+	return nil
 }
 
 func waitDinDInitializer(ctx context.Context, client DockerAPI, id string) error {

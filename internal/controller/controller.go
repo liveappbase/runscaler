@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,15 +40,43 @@ type DiskChecker interface {
 // MessageHandler passes it and manages runner lifecycle via a pluggable
 // InstanceProvider.
 type ScaleSetController struct {
-	instances       instanceState
-	scaleSetID      int
-	provider        provider.InstanceProvider
-	scalesetClient  ScaleSetClient
-	minRunners      int
-	maxRunners      int
-	logger          *slog.Logger
-	desiredMu       sync.Mutex
-	desiredRunners  int
+	instances      instanceState
+	scaleSetID     int
+	provider       provider.InstanceProvider
+	scalesetClient ScaleSetClient
+	minRunners     int
+	maxRunners     int
+	logger         *slog.Logger
+	desiredMu      sync.Mutex
+	desiredRunners int
+	// demandDesired and demandCount are the desired count and runner count
+	// demand was last computed from while the set could scale. acquired are
+	// the jobs this set acquired whose statistics have not come yet;
+	// superseded are those a newer message's statistics count, kept until
+	// that message's desired count is applied, so the replacement is one
+	// update. Each maps to its acquire time. acquiring are the jobs of an
+	// AcquireJobs call in flight (GitHub may have assigned them already).
+	// handled is the key (redeliveryKey) of the message whose starts and
+	// completions were applied but which is not acked yet (its acquire or
+	// its DELETE failed), so its redelivery, through a new session, only
+	// acquires. All under desiredMu. demandMu orders each
+	// compute-and-publish, so an older value is never published last.
+	demandDesired int
+	demandCount   int
+	acquired      map[int64]time.Time
+	superseded    map[int64]time.Time
+	acquiring     []int64
+	handled       string
+	// handoff is open from SupersedeAcquired until its message is done
+	// (EndHandoff): the superseded jobs' statistics are read, but the
+	// desired count that counts them may not be applied yet. No publish
+	// expires an acquired job while it is open; EndHandoff publishes the
+	// deferred expiry.
+	handoff  bool
+	demandMu sync.Mutex
+	// afterMarkDone runs inside HandleJobCompleted after the runner is
+	// marked done (tests).
+	afterMarkDone   func()
 	desiredRevision uint64
 	// pendingCompletions blocks scale-up between JobCompleted and the desired
 	// count callback that follows it in the same listener message. Without the
@@ -85,9 +114,31 @@ type ScaleSetController struct {
 	// startFailed notifies recovery after a JIT request or provider start
 	// fails. Known registrations remain owned until direct cleanup finishes.
 	startFailed          func()
+	stateChange          func()
 	registrationMu       sync.Mutex
 	registrations        map[int]*pendingRegistration
 	registrationInFlight bool
+	// now is the clock of the acquired-job bound (tests).
+	now func() time.Time
+	// afterFunc arms the timer that expires acquired jobs at their age
+	// limit (tests: a fake). expiryAt is when the armed one fires and
+	// stopExpiry stops it; expiryOff (Shutdown) arms no more. Under
+	// desiredMu.
+	afterFunc  func(time.Duration, func()) func() bool
+	expiryAt   time.Time
+	stopExpiry func() bool
+	expiryOff  bool
+	// drainStarted ends when the drain (or Shutdown) starts: an AcquireJobs
+	// call runs under it, so neither the call nor an SDK retry of it goes
+	// on after that.
+	drainStarted context.Context
+	startDrain   context.CancelFunc
+	// beforeDrainCancel runs before the drain's start cancels an RPC
+	// context (tests).
+	beforeDrainCancel func()
+	// inHandoff runs once SupersedeAcquired has moved the acquired jobs
+	// (tests).
+	inHandoff func()
 }
 
 // Option configures optional ScaleSetController behavior at construction time.
@@ -97,6 +148,17 @@ type Option func(*ScaleSetController)
 // ScaleSetController: startInstanceWithLease consults it before starting a
 // new runner and reclaims first if free space is low. Omitting this option
 // (the default) leaves diskChecker nil, so the check is skipped entirely.
+// withClock sets the clock that ages acquisitions (tests).
+func withClock(now func() time.Time) Option {
+	return func(s *ScaleSetController) { s.now = now }
+}
+
+// withAfterFunc sets the timer that ends an acquisition's demand at its age
+// limit (tests).
+func withAfterFunc(f func(time.Duration, func()) func() bool) Option {
+	return func(s *ScaleSetController) { s.afterFunc = f }
+}
+
 func WithDiskChecker(c DiskChecker) Option {
 	return func(s *ScaleSetController) {
 		s.diskChecker = c
@@ -112,6 +174,12 @@ func WithCapacityAllocator(a *capacity.Allocator) Option {
 			s.capacity = a
 		}
 	}
+}
+
+// WithStateChange runs f (it must not block) whenever the controller is
+// signalled, so the poll loop can re-read what this set advertises.
+func WithStateChange(f func()) Option {
+	return func(s *ScaleSetController) { s.stateChange = f }
 }
 
 // WithStartFailureNotifier coalesces recovery sweeps after a failed JIT
@@ -138,11 +206,14 @@ func NewScaleSetController(scaleSetID, minRunners, maxRunners int, p provider.In
 		capacity:       privateBroker.Register("standalone", minRunners),
 		reconcile:      make(chan struct{}, 1),
 		retryConfig:    config.DefaultRetry(),
+		now:            time.Now,
+		afterFunc:      func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	s.workCtx, s.cancelWork = context.WithCancel(context.Background())
+	s.drainStarted, s.startDrain = context.WithCancel(context.Background())
 	s.workerWG.Add(1)
 	go s.reconcileLoop()
 	return s
@@ -164,7 +235,9 @@ func (s *ScaleSetController) HandleDesiredRunnerCount(ctx context.Context, count
 	s.desiredRevision++
 	s.pendingCompletions = 0
 	s.demandStale = false
+	s.superseded = nil // these statistics count them
 	s.desiredMu.Unlock()
+	s.publishDemand(true)
 	s.signalReconcile()
 	// MessageHandler records this value as desired-runners. Reconciliation is
 	// asynchronous, so report the bounded target rather than a timing-dependent
@@ -197,15 +270,25 @@ func (s *ScaleSetController) HandleJobCompleted(ctx context.Context, jobInfo *sc
 		slog.String("runnerName", jobInfo.RunnerName),
 	)
 
+	// The runner leaves the count and the completion blocks scale-up in one
+	// demand step: a demand published between them would see the set able
+	// to scale with one runner fewer, and keep that value.
+	s.demandMu.Lock()
 	_, ready, ok := s.instances.markDone(jobInfo.RunnerName, reasonJobCompleted, jobInfo.Result)
+	if s.afterMarkDone != nil {
+		s.afterMarkDone()
+	}
+	if ok {
+		s.desiredMu.Lock()
+		s.pendingCompletions++
+		s.desiredMu.Unlock()
+	}
+	s.demandMu.Unlock()
 	if !ok {
 		s.logger.Warn("Job completed for unknown runner (already removed?)", slog.String("runnerName", jobInfo.RunnerName))
 		return nil
 	}
 	s.recordWorkSuccessFor(s.instances.attempt(jobInfo.RunnerName))
-	s.desiredMu.Lock()
-	s.pendingCompletions++
-	s.desiredMu.Unlock()
 	if !ready {
 		// The provider has started the runner but has not returned its instance
 		// ID yet. startInstanceWithLease observes the removing phase and
@@ -258,6 +341,7 @@ func (s *ScaleSetController) reconcileOne() bool {
 	if !canScale {
 		return false
 	}
+	s.publishDemand(false)
 	current := s.instances.count()
 	if current > target && s.instances.markIdleAboveTarget(target) {
 		return true
@@ -283,7 +367,7 @@ func (s *ScaleSetController) reconcileOne() bool {
 	// Demand may have changed while this scale set waited for host capacity.
 	target, canScale = s.scaleTarget()
 	if s.draining.Load() || !canScale || s.instances.count() >= target || !s.retryAllowed() {
-		lease.Release()
+		s.releaseLease(lease)
 		return false
 	}
 	if _, err := s.startInstanceWithLease(s.workCtx, lease); err != nil {
@@ -378,6 +462,9 @@ func (s *ScaleSetController) deregister(ctx context.Context, name, instanceID st
 }
 
 func (s *ScaleSetController) signalReconcile() {
+	if s.stateChange != nil {
+		s.stateChange()
+	}
 	if s.draining.Load() {
 		return
 	}
@@ -424,9 +511,11 @@ func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *
 	started := time.Now()
 	name := provider.NewRunnerName()
 	if !s.instances.reserve(name, lease) {
-		lease.Release()
+		s.releaseLease(lease)
 		return "", fmt.Errorf("runner name collision: %s", name)
 	}
+	// The job has a slot and a runner now: drop it from demand at once.
+	s.publishDemand(false)
 	attempt := s.recordStartAttempt(started)
 	s.instances.setAttempt(name, attempt)
 	jitRunnerID := 0
@@ -437,7 +526,7 @@ func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *
 			s.queueRegistration(name, jitRunnerID)
 		}
 		s.instances.failProvision(name)
-		lease.Release()
+		s.releaseLease(lease)
 		if jitRunnerID > 0 {
 			s.signalReconcile()
 		}
@@ -502,7 +591,7 @@ func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		_ = s.provider.RemoveInstance(cleanCtx, instanceID)
 		cancel()
-		lease.Release()
+		s.releaseLease(lease)
 		return "", fmt.Errorf("runner %s was no longer tracked after provider start", name)
 	}
 	if !needsReadiness {
@@ -636,6 +725,9 @@ func (s *ScaleSetController) handleExit(ctx context.Context, name, instanceID st
 	s.desiredMu.Unlock()
 	if unassigned {
 		s.recordStartFailureFor(s.workCtx, "runner_exited_before_ready", attempt)
+		// The pool learns the start wait now, not at the removal's end: a
+		// high set waiting to retry holds no slot back from a lower class.
+		s.publishDemand(false)
 	} else if worked {
 		s.runtimeMu.Lock()
 		s.runtime.UnexpectedExits++
@@ -650,6 +742,8 @@ func (s *ScaleSetController) handleExit(ctx context.Context, name, instanceID st
 }
 
 // Drain stops taking new work and waits for in-flight jobs and runner cleanup.
+// From its start the set advertises 0 and acquires no offered job (the poll
+// loop and MessageHandler read Draining).
 // Apparently idle runners are deregistered before their instances are removed,
 // so GitHub can retain runners it assigned before JobStarted arrived. Failed
 // cleanup is retried until it succeeds or ctx expires.
@@ -660,6 +754,10 @@ func (s *ScaleSetController) handleExit(ctx context.Context, name, instanceID st
 // Shutdown to force-remove anything left after a deadline or removal failure.
 func (s *ScaleSetController) Drain(ctx context.Context) error {
 	s.draining.Store(true)
+	s.startDrain()
+	if s.stateChange != nil {
+		s.stateChange() // the poll loop re-reads what this set takes: nothing
+	}
 	s.stopWork()
 	started := time.Now()
 
@@ -717,6 +815,22 @@ func (s *ScaleSetController) Drain(ctx context.Context) error {
 	}
 }
 
+// Draining reports whether the controller has stopped taking new work.
+func (s *ScaleSetController) Draining() bool { return s.draining.Load() }
+
+// untilDrain returns a context derived from ctx that also ends when the
+// drain starts.
+func (s *ScaleSetController) untilDrain(ctx context.Context) (context.Context, context.CancelFunc) {
+	c, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.drainStarted, func() {
+		if s.beforeDrainCancel != nil {
+			s.beforeDrainCancel()
+		}
+		cancel()
+	})
+	return c, func() { stop(); cancel() }
+}
+
 // Shutdown force-removes all managed runners in parallel.
 // The provided context should already be detached from cancellation
 // (e.g. via context.WithoutCancel); this method adds a timeout to
@@ -724,7 +838,9 @@ func (s *ScaleSetController) Drain(ctx context.Context) error {
 func (s *ScaleSetController) Shutdown(ctx context.Context) {
 	s.logger.Info("Shutting down runners")
 	s.draining.Store(true)
+	s.startDrain()
 	s.stopWork()
+	s.stopExpiryTimer()
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -784,7 +900,7 @@ func (s *ScaleSetController) finishRemoval(name, instanceID string) {
 	if !ok {
 		return
 	}
-	removed.lease.Release()
+	s.releaseLease(removed.lease)
 	s.logRemoved(name, instanceID, removed.reason, removed.job)
 	s.signalReconcile()
 }
@@ -840,4 +956,211 @@ func (s *ScaleSetController) InstanceCounts() (idle, busy int) {
 // health reporting without changing the older idle/busy counter contract.
 func (s *ScaleSetController) InstanceLifecycleCounts() (provisioning, idle, busy, removing int) {
 	return s.instances.lifecycleCounts()
+}
+
+// OwnInUse is what this set holds for advertising: provisioning, idle and
+// busy runners, not those in removal.
+func (s *ScaleSetController) OwnInUse() int {
+	provisioning, idle, busy, _ := s.instances.lifecycleCounts()
+	return provisioning + idle + busy
+}
+
+// acquiredMaxAge bounds how long an acquired job no statistics, start or
+// completion confirmed counts as demand.
+const acquiredMaxAge = 10 * time.Minute
+
+// publishDemand tells the pool how many runners this set wants and has no
+// slot for: min(max, min + desired + acquired jobs not in the statistics
+// yet + jobs being acquired) - runners, from the desired and runner counts
+// of the last pass that could scale. first marks a desired count read from
+// GitHub.
+func (s *ScaleSetController) publishDemand(first bool) {
+	s.demandMu.Lock()
+	defer s.demandMu.Unlock()
+	count := s.instances.count()
+	s.desiredMu.Lock()
+	if s.pendingCompletions == 0 && !s.demandStale {
+		s.demandDesired, s.demandCount = s.desiredRunners, count
+	}
+	now := s.now()
+	expired := 0
+	if !s.handoff {
+		expired = expireAcquired(s.acquired, now) + expireAcquired(s.superseded, now)
+	}
+	pending := len(s.acquired) + len(s.superseded) + len(s.acquiring)
+	n := min(s.maxRunners, s.minRunners+s.demandDesired+pending) - s.demandCount
+	s.armExpiryLocked(now)
+	s.desiredMu.Unlock()
+	s.runtimeMu.Lock()
+	s.runtime.ExpiredAcquisitions += int64(expired)
+	startWait := s.runtime.NextRetryAt
+	s.runtimeMu.Unlock()
+	// A set waiting to retry a failed start cannot take a slot now, so it
+	// holds none back from a lower class (its demand still bars dvitest).
+	s.capacity.SetStartWait(startWait)
+	if expired > 0 {
+		s.logger.Warn("Acquired jobs no message confirmed in 10 minutes no longer count as waiting for a slot",
+			slog.Int("jobs", expired))
+	}
+	if first {
+		s.capacity.SetDemand(n)
+	} else {
+		s.capacity.UpdateDemand(n)
+	}
+}
+
+// releaseLease gives a lease back after demand is recomputed, so a dvitest
+// claim at the release sees a CI job that is still waiting.
+func (s *ScaleSetController) releaseLease(l *capacity.Lease) {
+	s.publishDemand(false)
+	l.Release()
+}
+
+// armExpiryLocked keeps one timer armed for the oldest acquired job's age
+// limit, whose publish expires it with no other event (a reconnect outage
+// makes none); none while no acquired job is left. Under desiredMu.
+func (s *ScaleSetController) armExpiryLocked(now time.Time) {
+	var next time.Time
+	for _, jobs := range []map[int64]time.Time{s.acquired, s.superseded} {
+		for _, at := range jobs {
+			if deadline := at.Add(acquiredMaxAge); next.IsZero() || deadline.Before(next) {
+				next = deadline
+			}
+		}
+	}
+	if s.expiryOff {
+		next = time.Time{}
+	}
+	if next.Equal(s.expiryAt) {
+		return
+	}
+	if s.stopExpiry != nil {
+		s.stopExpiry()
+		s.stopExpiry = nil
+	}
+	s.expiryAt = next
+	if !next.IsZero() {
+		s.stopExpiry = s.afterFunc(next.Sub(now), func() { s.publishDemand(false) })
+	}
+}
+
+// stopExpiryTimer stops the expiry timer for good (Shutdown).
+func (s *ScaleSetController) stopExpiryTimer() {
+	s.desiredMu.Lock()
+	s.expiryOff = true
+	s.armExpiryLocked(s.now())
+	s.desiredMu.Unlock()
+}
+
+func expireAcquired(jobs map[int64]time.Time, now time.Time) int {
+	n := 0
+	for id, at := range jobs {
+		if now.Sub(at) >= acquiredMaxAge {
+			delete(jobs, id)
+			n++
+		}
+	}
+	return n
+}
+
+// BeginAcquire counts the jobs of an AcquireJobs call about to start as
+// demand: GitHub may assign them before its answer comes back.
+func (s *ScaleSetController) BeginAcquire(requestIDs []int64) {
+	s.desiredMu.Lock()
+	s.acquiring = slices.Clone(requestIDs)
+	s.desiredMu.Unlock()
+	s.publishDemand(false)
+}
+
+// NoteAcquired ends the AcquireJobs call in flight, in one update: the jobs
+// GitHub gave (requestIDs) stay demand until a later message's statistics
+// count them (SupersedeAcquired, then its desired count), the job starts or
+// ends on a runner (EndAcquired), or 10 minutes pass; the others drop.
+func (s *ScaleSetController) NoteAcquired(requestIDs []int64) {
+	s.desiredMu.Lock()
+	inFlight := len(s.acquiring) > 0
+	s.acquiring = nil
+	if len(requestIDs) > 0 && s.acquired == nil {
+		s.acquired = map[int64]time.Time{}
+	}
+	for _, id := range requestIDs {
+		s.acquired[id] = s.now()
+	}
+	s.desiredMu.Unlock()
+	if inFlight || len(requestIDs) > 0 {
+		s.publishDemand(false)
+	}
+}
+
+// handledBefore reports whether the starts and completions of the message
+// with this key were applied already (its acquire or its DELETE failed,
+// and it came again). An empty key is never handled before.
+func (s *ScaleSetController) handledBefore(key string) bool {
+	s.desiredMu.Lock()
+	defer s.desiredMu.Unlock()
+	return key != "" && s.handled == key
+}
+
+// markHandled records that the starts and completions of the message with
+// this key are applied; done clears it once that message is acked.
+// Another message, the initial one included, leaves the record alone.
+func (s *ScaleSetController) markHandled(key string, done bool) {
+	if key == "" {
+		return
+	}
+	s.desiredMu.Lock()
+	if !done {
+		s.handled = key
+	} else if s.handled == key {
+		s.handled = ""
+	}
+	s.desiredMu.Unlock()
+}
+
+// SupersedeAcquired marks the acquired jobs a newer message's statistics
+// count. They stay demand until that message's desired count is applied,
+// which replaces them in one update; call it before that message's own
+// acquire, and EndHandoff once that message is done. It publishes nothing.
+func (s *ScaleSetController) SupersedeAcquired() {
+	s.desiredMu.Lock()
+	if len(s.acquired) > 0 && s.superseded == nil {
+		s.superseded = map[int64]time.Time{}
+	}
+	for id, at := range s.acquired {
+		s.superseded[id] = at
+	}
+	s.acquired = nil
+	s.handoff = true
+	s.desiredMu.Unlock()
+	if s.inHandoff != nil {
+		s.inHandoff()
+	}
+}
+
+// EndHandoff closes the handoff SupersedeAcquired opened, once its message
+// is done, applied or not. If its desired count was not applied (an error,
+// or a draining set), the jobs still waiting may be due: publish, so they
+// expire and the timer is armed again.
+func (s *ScaleSetController) EndHandoff() {
+	s.desiredMu.Lock()
+	open := s.handoff
+	s.handoff = false
+	left := len(s.acquired) + len(s.superseded)
+	s.desiredMu.Unlock()
+	if open && left > 0 {
+		s.publishDemand(false)
+	}
+}
+
+// EndAcquired drops one acquired job: a runner has it, or it ended.
+func (s *ScaleSetController) EndAcquired(requestID int64) {
+	s.desiredMu.Lock()
+	_, ok := s.acquired[requestID]
+	_, old := s.superseded[requestID]
+	delete(s.acquired, requestID)
+	delete(s.superseded, requestID)
+	s.desiredMu.Unlock()
+	if ok || old {
+		s.publishDemand(false)
+	}
 }
