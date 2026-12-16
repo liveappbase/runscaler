@@ -27,7 +27,12 @@ func TestDinDDockerIntegration(t *testing.T) {
 	if os.Getenv("RUNSCALER_DIND_INTEGRATION") != "1" {
 		t.Skip("set RUNSCALER_DIND_INTEGRATION=1 to run disposable privileged Docker integration")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	deadline, hasDeadline := t.Deadline()
+	timeout, err := dinDIntegrationTimeout(os.Getenv, time.Now(), deadline, hasDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
@@ -348,4 +353,28 @@ func applyDinDIntegrationEnv(t *testing.T, dc *config.DockerConfig) {
 	if err := ss.Validate(); err != nil {
 		t.Fatalf("integration keys refused: %v", err)
 	}
+}
+
+// dinDIntegrationCleanup is the time a raised deadline leaves before go test's own deadline, for the test's cleanup.
+const dinDIntegrationCleanup = 5 * time.Minute
+
+// dinDIntegrationTimeout is the integration test's one deadline: RUNSCALER_DIND_TIMEOUT (a Go duration, more than 0
+// and at most 24h), else 10 minutes. A set value must end dinDIntegrationCleanup before go test's deadline (the
+// -timeout flag; go test's default is 10m), because past that deadline the binary panics and no cleanup runs.
+func dinDIntegrationTimeout(getenv func(string) string, now, deadline time.Time, hasDeadline bool) (time.Duration, error) {
+	v := getenv("RUNSCALER_DIND_TIMEOUT")
+	if v == "" {
+		return 10 * time.Minute, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("RUNSCALER_DIND_TIMEOUT=%q: %w", v, err)
+	}
+	if d <= 0 || d > 24*time.Hour {
+		return 0, fmt.Errorf("RUNSCALER_DIND_TIMEOUT=%q: want more than 0 and at most 24h", v)
+	}
+	if hasDeadline && now.Add(d+dinDIntegrationCleanup).After(deadline) {
+		return 0, fmt.Errorf("RUNSCALER_DIND_TIMEOUT=%q does not fit go test's deadline: set -timeout to more than %v, or 0", v, d+dinDIntegrationCleanup)
+	}
+	return d, nil
 }
