@@ -26,20 +26,27 @@ import (
 // and wait cancellation. Provider provisioning and cleanup remain real.
 type dinDFake struct {
 	*mockDocker
-	mu       sync.Mutex
-	objects  map[string]dockerclient.ContainerCreateOptions
-	stores   map[string]volume.Volume
-	stopped  map[string]bool
-	exits    map[string]chan struct{}
-	events   []string
-	fail     string
-	starting bool
-	initExit int64
-	onCreate func(dockerclient.ContainerCreateOptions)
+	mu         sync.Mutex
+	objects    map[string]dockerclient.ContainerCreateOptions
+	stores     map[string]volume.Volume
+	stopped    map[string]bool
+	exits      map[string]chan struct{}
+	events     []string
+	fail       string
+	starting   bool
+	initExit   int64
+	initBlocks bool
+	onCreate   func(dockerclient.ContainerCreateOptions)
 	// noNewPrivs models a daemon with no-new-privileges: sudo cannot gain root.
 	noNewPrivs bool
 	images     map[string]bool
 	pulls      []string
+	// daemonExits makes the daemon exit (code 1) as soon as it starts; logs holds each role's log text.
+	daemonExits bool
+	unhealthy   bool
+	logs        map[string]string
+	logsFail    bool
+	onInspect   func(role string)
 }
 
 func (m *dinDFake) ImageInspect(ctx context.Context, image string, options ...dockerclient.ImageInspectOption) (dockerclient.ImageInspectResult, error) {
@@ -147,6 +154,9 @@ func (m *dinDFake) ContainerStart(ctx context.Context, id string, _ dockerclient
 	if m.fail == "start:"+role {
 		return dockerclient.ContainerStartResult{}, errors.New("injected start failure")
 	}
+	if m.daemonExits && role == "daemon" {
+		m.stopped[id] = true
+	}
 	return dockerclient.ContainerStartResult{}, ctx.Err()
 }
 
@@ -159,6 +169,9 @@ func (m *dinDFake) ContainerInspect(ctx context.Context, id string, _ dockerclie
 	}
 	role := o.Config.Labels["runscaler.dind-role"]
 	m.events = append(m.events, "inspect:"+role)
+	if m.onInspect != nil {
+		m.onInspect(role)
+	}
 	if m.fail == "inspect:"+role {
 		return dockerclient.ContainerInspectResult{}, errors.New("injected inspect failure")
 	}
@@ -166,7 +179,14 @@ func (m *dinDFake) ContainerInspect(ctx context.Context, id string, _ dockerclie
 	if m.starting {
 		health = container.Starting
 	}
-	return dockerclient.ContainerInspectResult{Container: container.InspectResponse{ID: id, Config: o.Config, State: &container.State{Running: !m.stopped[id], Health: &container.Health{Status: health}}}}, ctx.Err()
+	if m.unhealthy {
+		health = container.Unhealthy
+	}
+	state := &container.State{Running: !m.stopped[id], Health: &container.Health{Status: health}}
+	if m.daemonExits && role == "daemon" && m.stopped[id] {
+		state.Status, state.ExitCode = container.StateExited, 1
+	}
+	return dockerclient.ContainerInspectResult{Container: container.InspectResponse{ID: id, Config: o.Config, State: state}}, ctx.Err()
 }
 
 func (m *dinDFake) ContainerStop(ctx context.Context, id string, _ dockerclient.ContainerStopOptions) (dockerclient.ContainerStopResult, error) {
@@ -276,7 +296,7 @@ func (m *dinDFake) ContainerWait(ctx context.Context, id string, _ dockerclient.
 		e <- cerrdefs.ErrNotFound
 	} else if failure == "wait:daemon" && o.Config.Labels[dindRoleLabel] == "daemon" {
 		e <- errors.New("injected monitor failure")
-	} else if o.Config.Labels["runscaler.dind-role"] == "init" {
+	} else if o.Config.Labels["runscaler.dind-role"] == "init" && !m.initBlocks {
 		r <- container.WaitResponse{StatusCode: status}
 	} else {
 		go func() {
@@ -289,6 +309,22 @@ func (m *dinDFake) ContainerWait(ctx context.Context, id string, _ dockerclient.
 		}()
 	}
 	return dockerclient.ContainerWaitResult{Result: r, Error: e}
+}
+
+func (m *dinDFake) ContainerLogs(ctx context.Context, id string, _ dockerclient.ContainerLogsOptions) (dockerclient.ContainerLogsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.logsFail {
+		return nil, errors.New("injected logs failure")
+	}
+	o, ok := m.objects[id]
+	if !ok {
+		return nil, cerrdefs.ErrNotFound
+	}
+	return dinDFakeLogStream(m.logs[o.Config.Labels[dindRoleLabel]]), nil
 }
 
 func newDinDTestProvider(m *dinDFake) *DockerProvider {

@@ -1,21 +1,26 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/google/uuid"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	dockerclient "github.com/moby/moby/client"
 
 	"github.com/ysya/runscaler/internal/config"
+	"github.com/ysya/runscaler/internal/shell"
 )
 
 func (p *DockerProvider) persistentMounts() []mount.Mount {
@@ -61,15 +66,25 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	vm := func(role, target string) mount.Mount {
 		return mount.Mount{Type: mount.TypeVolume, Source: volumes[role], Target: target, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}
 	}
+	// The initializer runs as root, so it also takes ownership of the shared and cache volumes: under a daemon with
+	// no-new-privileges the runner's own sudo cannot. It mounts them at the runner's paths, with copy allowed, so a
+	// fresh volume is seeded from the runner image exactly as the runner would seed it.
+	initMounts := []mount.Mount{vm("work", "/dind-work"), vm("externals", "/dind-externals")}
+	var owned []string
+	for _, m := range p.persistentMounts() {
+		initMounts = append(initMounts, m)
+		owned = append(owned, m.Target)
+	}
+	initCmd := dinDInitCommand(owned)
 	init, err := client.ContainerCreate(ctx, dockerclient.ContainerCreateOptions{
 		Name: prefix + "-init", Platform: p.platform,
 		Config: &container.Config{
 			Image: p.runnerImage, User: "0", Entrypoint: []string{"sh", "-c"},
-			Cmd:    []string{`chown 1001:123 /dind-work /dind-externals && cp -a /home/runner/externals/. /dind-externals/`},
+			Cmd:    []string{initCmd},
 			Labels: dindLabels(instance, "init"),
 		},
 		HostConfig: &container.HostConfig{
-			Mounts:    []mount.Mount{vm("work", "/dind-work"), vm("externals", "/dind-externals")},
+			Mounts:    initMounts,
 			Resources: p.containerResources(), NetworkMode: "none",
 		},
 	})
@@ -197,15 +212,90 @@ func (p *DockerProvider) applyDinDDaemonSecurity(h *container.HostConfig) error 
 	return nil
 }
 
+// dinDInitCommand is the initializer's shell text: the work and externals folders, then each persistent volume.
+func dinDInitCommand(targets []string) string {
+	initCmd := `chown 1001:123 /dind-work /dind-externals && cp -a /home/runner/externals/. /dind-externals/`
+	if len(targets) == 0 {
+		return initCmd
+	}
+	// Taking ownership is best effort, as the runner's own fix_own was: a volume that cannot be chowned (for example
+	// root_squash) must not stop every start; a job that cannot write it fails visibly instead.
+	var own strings.Builder
+	own.WriteString(`own_volume() { [ "$(stat -c %u "$1")" = 1001 ] || { echo "taking ownership of $1"; chown -R 1001:123 "$1"; }; }; ` + initCmd + " && {")
+	for _, target := range targets {
+		fmt.Fprintf(&own, " own_volume %s;", shell.Quote(target))
+	}
+	own.WriteString(" :; }")
+	return own.String()
+}
+
 func waitDinDInitializer(ctx context.Context, client DockerAPI, id string) error {
 	result, err := waitContainerResult(ctx, client, id)
+	if err != nil && ctx.Err() != nil {
+		return withDinDLog(ctx, client, id, fmt.Errorf("wait for DinD initializer: %w", err))
+	}
 	if err != nil {
 		return fmt.Errorf("wait for DinD initializer: %w", err)
 	}
 	if result.StatusCode != 0 {
-		return fmt.Errorf("DinD initializer exited with code %d", result.StatusCode)
+		return withDinDLog(ctx, client, id, fmt.Errorf("DinD initializer exited with code %d", result.StatusCode))
 	}
 	return nil
+}
+
+// dinDLogTailBytes bounds the log text an error carries; the newest bytes are kept, because the reason a daemon or
+// initializer stopped is in its last lines.
+const dinDLogTailBytes = 16 * 1024
+
+// dinDLogTail returns the end of a container's last 40 log lines: at most dinDLogTailBytes, the newest kept, with a
+// marker when earlier text was cut. The read has its own short context, so it works after a startup deadline.
+func dinDLogTail(ctx context.Context, client DockerAPI, id string) (string, error) {
+	ctx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer done()
+	stream, err := client.ContainerLogs(ctx, id, dockerclient.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "40"})
+	if err != nil {
+		return "", err
+	}
+	defer stream.Close()
+	w := &tailLogWriter{keep: dinDLogTailBytes}
+	_, err = stdcopy.StdCopy(w, w, &boundedDockerFrames{source: io.LimitReader(stream, 1024*1024)})
+	if err != nil && w.buf.Len() == 0 {
+		return "", err
+	}
+	text := w.buf.String()
+	if w.cut {
+		if i := strings.IndexByte(text, '\n'); i >= 0 && i < len(text)-1 {
+			text = text[i+1:]
+		}
+		text = "[earlier log cut]\n" + text
+	}
+	return strings.TrimRight(text, "\n"), nil
+}
+
+// tailLogWriter keeps only the last keep bytes written to it.
+type tailLogWriter struct {
+	buf  bytes.Buffer
+	keep int
+	cut  bool
+}
+
+func (w *tailLogWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	w.buf.Write(p)
+	if over := w.buf.Len() - w.keep; over > 0 {
+		w.buf.Next(over)
+		w.cut = true
+	}
+	return n, nil
+}
+
+// withDinDLog adds a container's log tail to a startup error (the rollback removes the container and its log).
+func withDinDLog(ctx context.Context, client DockerAPI, id string, cause error) error {
+	tail, err := dinDLogTail(ctx, client, id)
+	if err != nil {
+		return fmt.Errorf("%w (log unavailable: %v)", cause, err)
+	}
+	return fmt.Errorf("%w; its last log lines:\n%s", cause, tail)
 }
 
 func waitDinDReady(ctx context.Context, client DockerAPI, id string) error {
@@ -213,24 +303,31 @@ func waitDinDReady(ctx context.Context, client DockerAPI, id string) error {
 	defer ticker.Stop()
 	for {
 		result, err := client.ContainerInspect(ctx, id, dockerclient.ContainerInspectOptions{})
+		if err != nil && ctx.Err() != nil {
+			return withDinDLog(ctx, client, id, fmt.Errorf("wait for DinD daemon readiness: %w", ctx.Err()))
+		}
 		if err != nil {
 			return fmt.Errorf("inspect DinD daemon readiness: %w", err)
 		}
 		state := result.Container.State
 		if state == nil || !state.Running {
-			return errors.New("DinD daemon exited before becoming ready")
+			code := -1
+			if state != nil {
+				code = state.ExitCode
+			}
+			return withDinDLog(ctx, client, id, fmt.Errorf("DinD daemon exited before becoming ready (exit code %d)", code))
 		}
 		if state.Health != nil {
 			switch state.Health.Status {
 			case container.Healthy:
 				return nil
 			case container.Unhealthy:
-				return errors.New("DinD daemon became unhealthy before startup completed")
+				return withDinDLog(ctx, client, id, errors.New("DinD daemon became unhealthy before startup completed"))
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("wait for DinD daemon readiness: %w", ctx.Err())
+			return withDinDLog(ctx, client, id, fmt.Errorf("wait for DinD daemon readiness: %w", ctx.Err()))
 		case <-ticker.C:
 		}
 	}
