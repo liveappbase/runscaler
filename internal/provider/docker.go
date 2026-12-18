@@ -296,12 +296,15 @@ func (p *DockerProvider) pullDockerImage(ctx context.Context, image string) erro
 }
 
 func (p *DockerProvider) inspectDockerImage(ctx context.Context, image string) error {
-	if p.platform != nil {
-		_, err := p.dockerClient.ImageInspect(ctx, image, dockerclient.ImageInspectWithPlatform(p.platform))
-		return err
-	}
-	_, err := p.dockerClient.ImageInspect(ctx, image)
+	_, err := p.inspectDockerImageResult(ctx, image)
 	return err
+}
+
+func (p *DockerProvider) inspectDockerImageResult(ctx context.Context, image string) (dockerclient.ImageInspectResult, error) {
+	if p.platform != nil {
+		return p.dockerClient.ImageInspect(ctx, image, dockerclient.ImageInspectWithPlatform(p.platform))
+	}
+	return p.dockerClient.ImageInspect(ctx, image)
 }
 
 // RemoveInstance removes a runner and its explicitly owned child resources.

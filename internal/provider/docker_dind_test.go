@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,10 +15,12 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/volume"
 	dockerclient "github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/ysya/runscaler/internal/config"
 )
@@ -47,18 +50,43 @@ type dinDFake struct {
 	logs        map[string]string
 	logsFail    bool
 	onInspect   func(role string)
+	// entrypoints is each image's Config.Entrypoint for ImageInspect (absent: dockerd-entrypoint.sh, the dind image's);
+	// noEntrypoint makes every image report none.
+	entrypoints  map[string][]string
+	noEntrypoint bool
+	// inspectOpts counts, per image, the ImageInspect calls that passed an option (a platform).
+	inspectOpts map[string]int
 }
 
 func (m *dinDFake) ImageInspect(ctx context.Context, image string, options ...dockerclient.ImageInspectOption) (dockerclient.ImageInspectResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(options) > 0 {
+		if m.inspectOpts == nil {
+			m.inspectOpts = map[string]int{}
+		}
+		m.inspectOpts[image]++
+	}
 	if m.images == nil {
-		return m.mockDocker.ImageInspect(ctx, image, options...)
+		r, err := m.mockDocker.ImageInspect(ctx, image, options...)
+		return m.withEntrypoint(image, r), err
 	}
 	if !m.images[image] {
 		return dockerclient.ImageInspectResult{}, cerrdefs.ErrNotFound
 	}
-	return dockerclient.ImageInspectResult{}, ctx.Err()
+	return m.withEntrypoint(image, dockerclient.ImageInspectResult{}), ctx.Err()
+}
+
+func (m *dinDFake) withEntrypoint(image string, r dockerclient.ImageInspectResult) dockerclient.ImageInspectResult {
+	ep, ok := m.entrypoints[image]
+	if !ok {
+		ep = []string{"dockerd-entrypoint.sh"}
+	}
+	if m.noEntrypoint {
+		ep = nil
+	}
+	r.Config = &dockerspec.DockerOCIImageConfig{ImageConfig: ocispec.ImageConfig{Entrypoint: ep}}
+	return r
 }
 
 func (m *dinDFake) ImagePull(ctx context.Context, image string, options dockerclient.ImagePullOptions) (dockerclient.ImagePullResponse, error) {
@@ -811,4 +839,166 @@ func TestDinDMissingSeccompProfileFailsStart(t *testing.T) {
 	if len(m.objects) != 0 || len(m.stores) != 0 {
 		t.Fatalf("rollback leaked: %v %v", m.objects, m.stores)
 	}
+}
+
+// A daemon with a capability list cannot write the cgroup mount Docker gives a non-privileged container (read-only), and
+// a rootless daemon refuses writable-cgroups; the dind entrypoint needs it writable (its /sys/fs/cgroup/init). So the
+// narrow daemon mounts a fresh cgroup2 over its own (the root of its cgroup namespace, pinned private), then runs the
+// image's own entrypoint as PID 1 with the same arguments. The privileged daemon keeps the image's entrypoint; both
+// daemons get a private cgroup namespace, whatever the host daemon's default.
+func TestDinDNarrowDaemonMountsItsOwnCgroup(t *testing.T) {
+	m := newDinDFake()
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDCapabilities: []string{"SYS_ADMIN"},
+	}}, m, slog.New(slog.DiscardHandler))
+	if _, err := p.StartInstance(context.Background(), "narrow", ""); err != nil {
+		t.Fatal(err)
+	}
+	d := dinDObject(t, m, "daemon")
+	want := []string{"sh", "-c", `umount /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec "$@"`, "dind-cgroup", "dockerd-entrypoint.sh"}
+	if !slices.Equal([]string(d.Config.Entrypoint), want) {
+		t.Fatalf("narrow daemon entrypoint %q, want %q", d.Config.Entrypoint, want)
+	}
+	if !slices.Equal([]string(d.Config.Cmd), []string{"dockerd", "--host=unix:///var/run/docker.sock", "--group=123"}) {
+		t.Fatalf("narrow daemon arguments changed: %v", d.Config.Cmd)
+	}
+	if d.HostConfig.CgroupnsMode != "private" {
+		t.Fatalf("narrow daemon cgroup namespace %q, want private", d.HostConfig.CgroupnsMode)
+	}
+
+	m = newDinDFake()
+	if _, err := newDinDTestProvider(m).StartInstance(context.Background(), "today", ""); err != nil {
+		t.Fatal(err)
+	}
+	d = dinDObject(t, m, "daemon")
+	if d.Config.Entrypoint != nil {
+		t.Fatalf("control: the privileged daemon must keep the image's entrypoint, got %q", d.Config.Entrypoint)
+	}
+	if d.HostConfig.CgroupnsMode != "private" {
+		t.Fatalf("privileged daemon cgroup namespace %q, want private", d.HostConfig.CgroupnsMode)
+	}
+}
+
+// The wrapper runs the CONFIGURED image's entrypoint (a custom dind image may have its own), and an image with none
+// fails the start with nothing left behind.
+func TestDinDNarrowDaemonRunsTheImageEntrypoint(t *testing.T) {
+	m := newDinDFake()
+	m.entrypoints = map[string][]string{"custom:dind": {"/my-entry.sh", "--x"}}
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDImage: "custom:dind", DinDCapabilities: []string{"SYS_ADMIN"},
+	}}, m, slog.New(slog.DiscardHandler))
+	if _, err := p.StartInstance(context.Background(), "custom", ""); err != nil {
+		t.Fatal(err)
+	}
+	e := dinDObject(t, m, "daemon").Config.Entrypoint
+	if len(e) != 6 || !slices.Equal([]string(e[4:]), []string{"/my-entry.sh", "--x"}) {
+		t.Fatalf("custom image entrypoint not run: %q", e)
+	}
+
+	m = newDinDFake()
+	m.noEntrypoint = true
+	p = NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDCapabilities: []string{"SYS_ADMIN"},
+	}}, m, slog.New(slog.DiscardHandler))
+	_, err := p.StartInstance(context.Background(), "noentry", "")
+	if err == nil || !strings.Contains(err.Error(), "no entrypoint") {
+		t.Fatalf("an image with no entrypoint must fail the start, got %v", err)
+	}
+	if len(m.objects) != 0 || len(m.stores) != 0 {
+		t.Fatalf("rollback leaked: %v %v", m.objects, m.stores)
+	}
+}
+
+// The entrypoint read of a narrow daemon passes the set's platform, as the image ensure does (without it a
+// cross-platform set finds no image).
+func TestDinDNarrowEntrypointReadUsesThePlatform(t *testing.T) {
+	m := newDinDFake()
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{
+		DaemonMode: "dind", DinDCapabilities: []string{"SYS_ADMIN"},
+	}}, m, slog.New(slog.DiscardHandler))
+	p.platform = &ocispec.Platform{OS: "linux", Architecture: "amd64"}
+	img := p.dindConfig.EffectiveDinDImage()
+	if _, err := p.dinDDaemonEntrypoint(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if m.inspectOpts[img] != 1 {
+		t.Fatalf("the entrypoint read of %s passed no platform (inspects with options: %d)", img, m.inspectOpts[img])
+	}
+}
+
+// The wrapper's shell text, run by a real sh over stub umount, mount and an image entrypoint: the order, the
+// arguments passed on whole, the entrypoint replacing the shell (exec: the same pid, so it is PID 1 in the
+// container), and no entrypoint run when the unmount or the mount fails.
+func TestDinDFreshCgroupWrapperRuns(t *testing.T) {
+	// The shell: the first whose control (the same text without exec) runs the entrypoint as ANOTHER pid. dash, ash and
+	// bash 5 run the last command of `a && b` without a fork even with no exec, so there the exec cannot be measured.
+	var sh string
+	measured := false
+	for _, c := range []string{"/bin/bash", "bash", "sh"} {
+		path, err := exec.LookPath(c)
+		if err != nil {
+			continue
+		}
+		if sh == "" {
+			sh = path
+		}
+		noExec := slices.Clone(dinDFreshCgroupPrefix)
+		noExec[2] = strings.Replace(noExec[2], `exec "$@"`, `"$@"`, 1)
+		if _, pid, wpid, err := runFreshCgroupWrapper(t, path, noExec, ""); err == nil && pid != wpid {
+			sh, measured = path, true
+			break
+		}
+	}
+	if sh == "" {
+		t.Skip("no sh")
+	}
+	if !measured {
+		t.Logf("no shell here forks for the last command without exec: the exec (PID 1) cannot be measured; order and arguments still are")
+	}
+	for _, fail := range []string{"", "umount", "mount"} {
+		got, pid, wpid, runErr := runFreshCgroupWrapper(t, sh, dinDFreshCgroupPrefix, fail)
+		want := "umount [/sys/fs/cgroup]\nmount [-t] [cgroup2] [cgroup2] [/sys/fs/cgroup]\nmy-entry.sh [dockerd] [--host=unix:///var/run/docker.sock] [--group=a b]\n"
+		switch fail {
+		case "umount":
+			want = "umount [/sys/fs/cgroup]\n"
+		case "mount":
+			want = "umount [/sys/fs/cgroup]\nmount [-t] [cgroup2] [cgroup2] [/sys/fs/cgroup]\n"
+		}
+		if got != want {
+			t.Fatalf("%s fail=%q: calls\n%s\nwant\n%s", sh, fail, got, want)
+		}
+		if (fail == "") != (runErr == nil) {
+			t.Fatalf("%s fail=%q: exit %v", sh, fail, runErr)
+		}
+		if fail == "" && measured && pid != wpid {
+			t.Fatalf("%s: the entrypoint ran as pid %s, not the wrapper's %s: no exec", sh, pid, wpid)
+		}
+	}
+}
+
+// runFreshCgroupWrapper runs PREFIX's shell text with SH over stub umount, mount and my-entry.sh (FAIL names the stub
+// that exits 3): the calls in order, the entrypoint's pid, the wrapper's pid, and the exit.
+func runFreshCgroupWrapper(t *testing.T, sh string, prefix []string, fail string) (calls, pid, wrapperPid string, runErr error) {
+	t.Helper()
+	dir := t.TempDir()
+	log, pidf := filepath.Join(dir, "log"), filepath.Join(dir, "pid")
+	for _, name := range []string{"umount", "mount", "my-entry.sh"} {
+		body := "#!/bin/sh\nprintf '%s' \"" + name + "\" >> " + log + "\nfor a in \"$@\"; do printf ' [%s]' \"$a\" >> " + log + "; done\necho >> " + log + "\n"
+		if name == "my-entry.sh" {
+			body = "#!/bin/sh\necho $$ > " + pidf + "\n" + body[len("#!/bin/sh\n"):] // its pid first
+		}
+		if name == fail {
+			body += "exit 3\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := append(append([]string{}, prefix[1:]...), "my-entry.sh", "dockerd", "--host=unix:///var/run/docker.sock", "--group=a b")
+	cmd := exec.Command(sh, args...)
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+	runErr = cmd.Run()
+	got, _ := os.ReadFile(log)
+	p, _ := os.ReadFile(pidf)
+	return string(got), strings.TrimSpace(string(p)), fmt.Sprint(cmd.Process.Pid), runErr
 }
