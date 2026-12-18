@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -116,19 +117,26 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 		limit := p.dindConfig.DinDPidsLimit
 		limits.PidsLimit = &limit
 	}
-	daemonHost := &container.HostConfig{Mounts: daemonMounts, Resources: limits}
+	// a private cgroup namespace, whatever the host daemon's default: the daemon (and the narrow one's fresh cgroup2
+	// mount) sees only its own subtree
+	daemonHost := &container.HostConfig{Mounts: daemonMounts, Resources: limits, CgroupnsMode: "private"}
 	if err := p.applyDinDDaemonSecurity(daemonHost); err != nil {
 		return "", err
 	}
 	if p.network != "" {
 		daemonHost.NetworkMode = container.NetworkMode(p.network)
 	}
+	daemonEntrypoint, err := p.dinDDaemonEntrypoint(ctx, daemonHost.Privileged)
+	if err != nil {
+		return "", err
+	}
 	daemon, err := client.ContainerCreate(ctx, dockerclient.ContainerCreateOptions{
 		Name: prefix + "-daemon", Platform: p.platform,
 		Config: &container.Config{
-			Image:  p.dindConfig.EffectiveDinDImage(),
-			Cmd:    []string{"dockerd", "--host=unix:///var/run/docker.sock", "--group=123"},
-			Labels: dindLabels(instance, "daemon"),
+			Image:      p.dindConfig.EffectiveDinDImage(),
+			Entrypoint: daemonEntrypoint,
+			Cmd:        []string{"dockerd", "--host=unix:///var/run/docker.sock", "--group=123"},
+			Labels:     dindLabels(instance, "daemon"),
 			Healthcheck: &container.HealthConfig{
 				Test:     []string{"CMD", "docker", "--host=unix:///var/run/docker.sock", "info"},
 				Interval: time.Second, Timeout: 5 * time.Second, Retries: 120,
@@ -392,4 +400,34 @@ func (p *DockerProvider) stopRunnerForDaemonFailure(ctx context.Context, id stri
 	// daemon failure here would ask the controller to retry observation forever
 	// when the daemon was removed, retaining the dead runner's capacity slot.
 	return nil
+}
+
+// dinDFreshCgroupPrefix starts the entrypoint of a daemon with a capability list: Docker mounts a non-privileged
+// container's /sys/fs/cgroup read-only, and a rootless daemon refuses writable-cgroups, but the dind entrypoint must
+// create /sys/fs/cgroup/init. With SYS_ADMIN the container may mount a fresh cgroup2 over its own mount: the root of
+// its cgroup namespace (pinned private), the view a privileged daemon gets. Then `exec "$@"` runs the image's own
+// entrypoint (appended after this prefix) as PID 1 with the daemon's arguments (the Cmd); a failed unmount or mount
+// starts no daemon (its log names the step).
+var dinDFreshCgroupPrefix = []string{"sh", "-c",
+	`umount /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec "$@"`, "dind-cgroup"}
+
+// dinDDaemonEntrypoint is the daemon container's entrypoint: nil (the image's own) for a privileged daemon; for one with
+// a capability list the fresh-cgroup prefix and then the image's entrypoint, read from the image.
+func (p *DockerProvider) dinDDaemonEntrypoint(ctx context.Context, privileged bool) ([]string, error) {
+	if privileged {
+		return nil, nil
+	}
+	image := p.dindConfig.EffectiveDinDImage()
+	img, err := p.inspectDockerImageResult(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("inspect DinD daemon image %s: %w", image, err)
+	}
+	var ep []string
+	if img.Config != nil {
+		ep = img.Config.Entrypoint
+	}
+	if len(ep) == 0 {
+		return nil, fmt.Errorf("DinD daemon image %s has no entrypoint: a daemon with a capability list runs the image's entrypoint after its fresh cgroup2 mount", image)
+	}
+	return append(slices.Clone(dinDFreshCgroupPrefix), ep...), nil
 }
